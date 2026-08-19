@@ -1,0 +1,5 @@
+This is a FraudLens malware intelligence test file.
+
+PowerShell
+https://example.com/login
+192.168.1.10

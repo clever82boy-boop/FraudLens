@@ -1,0 +1,1587 @@
+import asyncio
+import os
+from datetime import datetime, timezone
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    PreCheckoutQuery,
+)
+from dotenv import load_dotenv
+
+from app.analyzers.url import analyze_url
+from app.analyzers.domain import get_dns_records
+from app.analyzers.rdap import get_rdap_data
+from app.analyzers.website import analyze_website
+from app.analyzers.impersonation import analyze_impersonation
+
+from app.reputation.local import LocalReputationProvider
+from app.reputation.virustotal import VirusTotalProvider
+from app.reputation.aggregator import ReputationAggregator
+
+from app.risk.engine import calculate_risk
+
+from app.premium.access import (
+    get_user_plan,
+    get_daily_investigations,
+    get_remaining_investigations,
+    can_investigate,
+    record_investigation,
+    activate_premium,
+    get_premium_expiry,
+)
+
+from app.payment.stars import (
+    send_premium_invoice,
+    PREMIUM_STARS,
+    PREMIUM_DAYS,
+)
+
+
+# =========================================
+# CONFIGURATION
+# =========================================
+
+load_dotenv()
+
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+
+if not TOKEN:
+    raise RuntimeError(
+        "TELEGRAM_BOT_TOKEN is missing from .env"
+    )
+
+bot = Bot(token=TOKEN)
+
+dp = Dispatcher()
+
+reputation_provider = ReputationAggregator(
+    [
+        LocalReputationProvider(),
+        VirusTotalProvider(),
+    ]
+)
+
+
+# =========================================
+# HELPERS
+# =========================================
+
+def escape_html(text: str) -> str:
+    """
+    Escape text before inserting it into
+    Telegram HTML messages.
+    """
+
+    if text is None:
+        return ""
+
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def format_list(
+    items,
+    empty_text="None detected",
+):
+    """
+    Format a list for Telegram.
+    """
+
+    if not items:
+        return f"• {empty_text}"
+
+    return "\n".join(
+        f"• <code>{escape_html(item)}</code>"
+        for item in items
+    )
+
+
+def get_risk_display(level: str) -> str:
+    """
+    Convert risk level into Telegram display.
+    """
+
+    if level == "HIGH":
+        return "🔴 HIGH RISK"
+
+    if level == "MEDIUM":
+        return "🟠 MEDIUM RISK"
+
+    return "🟢 LOW RISK"
+
+
+def calculate_domain_age(
+    created: str | None,
+) -> str:
+    """
+    Calculate domain age from RDAP creation date.
+    """
+
+    if not created:
+        return "Unknown"
+
+    try:
+
+        created_dt = datetime.fromisoformat(
+            created.replace("Z", "+00:00")
+        )
+
+        if created_dt.tzinfo is None:
+            created_dt = created_dt.replace(
+                tzinfo=timezone.utc
+            )
+
+        age_days = (
+            datetime.now(timezone.utc)
+            - created_dt
+        ).days
+
+        return f"{max(age_days, 0):,} days"
+
+    except (ValueError, TypeError):
+        return "Unknown"
+
+
+def get_reputation_value(
+    reputation_result,
+    attribute,
+    default=None,
+):
+    """
+    Safely read attributes from the reputation
+    provider result.
+    """
+
+    return getattr(
+        reputation_result,
+        attribute,
+        default,
+    )
+
+
+# =========================================
+# PREMIUM KEYBOARD
+# =========================================
+
+def premium_keyboard() -> InlineKeyboardMarkup:
+    """
+    Create the Premium purchase button.
+    """
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=(
+                        f"⭐ Buy Premium — "
+                        f"{PREMIUM_STARS} Stars"
+                    ),
+                    callback_data="buy_premium",
+                )
+            ]
+        ]
+    )
+
+
+# =========================================
+# START COMMAND
+# =========================================
+
+@dp.message(CommandStart())
+async def start_handler(
+    message: Message,
+):
+    """
+    /start command.
+    """
+
+    await message.answer(
+        "🛡️ <b>Welcome to FraudLens.</b>\n\n"
+
+        "I help investigate suspicious links "
+        "and potential scams.\n\n"
+
+        "🔎 <b>Usage:</b>\n"
+        "<code>/investigate https://example.com</code>\n\n"
+
+        "💎 <b>Premium:</b>\n"
+        "<code>/premium</code>\n\n"
+
+        "FraudLens analyzes:\n"
+        "• URL structure\n"
+        "• DNS records\n"
+        "• Domain registration\n"
+        "• Website behavior\n"
+        "• Reputation intelligence\n"
+        "• Brand impersonation\n"
+        "• QR / Quishing codes\n"
+        "• Risk indicators\n\n"
+
+        "⚠️ FraudLens provides a preliminary "
+        "automated assessment.",
+
+        parse_mode="HTML",
+    )
+
+
+# =========================================
+# PREMIUM COMMAND
+# =========================================
+
+@dp.message(Command("premium"))
+async def premium_handler(
+    message: Message,
+):
+    """
+    Show the user's current plan and
+    Premium purchase option.
+    """
+
+    user = message.from_user
+
+    if not user:
+        return
+
+    user_id = user.id
+
+    plan = get_user_plan(user_id)
+
+    used = get_daily_investigations(
+        user_id
+    )
+
+    remaining = get_remaining_investigations(
+        user_id
+    )
+
+    # =====================================
+    # PREMIUM USER
+    # =====================================
+
+    if plan.name == "PREMIUM":
+
+        expiry = get_premium_expiry(
+            user_id
+        )
+
+        if expiry is None:
+
+            expiry_text = "Never (Admin)"
+
+        else:
+
+            expiry_text = expiry.strftime(
+                "%Y-%m-%d %H:%M UTC"
+            )
+
+        await message.answer(
+            "💎 <b>FraudLens Premium</b>\n\n"
+
+            "<b>Current plan:</b> 🟣 PREMIUM\n\n"
+
+            "⭐ Unlimited investigations\n"
+            "⭐ Advanced reputation intelligence\n"
+            "⭐ Detailed reports\n"
+            "⭐ QR / Quishing analysis\n\n"
+
+            f"<b>Premium expires:</b>\n"
+            f"<code>{escape_html(expiry_text)}</code>\n\n"
+
+            "Your Premium access is active.",
+
+            parse_mode="HTML",
+        )
+
+        return
+
+    # =====================================
+    # FREE USER
+    # =====================================
+
+    if remaining is None:
+
+        remaining_text = "Unlimited"
+
+    else:
+
+        remaining_text = str(
+            remaining
+        )
+
+    await message.answer(
+        "💎 <b>FraudLens Premium</b>\n\n"
+
+        "<b>Current plan:</b> 🟢 FREE\n\n"
+
+        f"<b>Investigations today:</b> "
+        f"{used}/3\n"
+
+        f"<b>Remaining:</b> "
+        f"{remaining_text}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n"
+        "💎 <b>PREMIUM FEATURES</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        "⭐ Unlimited investigations\n"
+        "⭐ Advanced reputation intelligence\n"
+        "⭐ Detailed reports\n"
+        "⭐ QR / Quishing analysis\n\n"
+
+        f"<b>Premium:</b> "
+        f"{PREMIUM_STARS} ⭐ / "
+        f"{PREMIUM_DAYS} days\n\n"
+
+        "Pay securely using Telegram Stars.",
+
+        parse_mode="HTML",
+        reply_markup=premium_keyboard(),
+    )
+
+
+# =========================================
+# BUY PREMIUM BUTTON
+# =========================================
+
+@dp.callback_query(
+    F.data == "buy_premium"
+)
+async def buy_premium_handler(
+    callback,
+):
+    """
+    Send the Telegram Stars invoice.
+    """
+
+    user = callback.from_user
+
+    if not user:
+        return
+
+    user_id = user.id
+
+    # =====================================
+    # ALREADY PREMIUM
+    # =====================================
+
+    if get_user_plan(user_id).name == "PREMIUM":
+
+        await callback.answer(
+            "You already have Premium.",
+            show_alert=True,
+        )
+
+        return
+
+    # =====================================
+    # ACKNOWLEDGE BUTTON
+    # =====================================
+
+    await callback.answer()
+
+    # =====================================
+    # SEND INVOICE
+    # =====================================
+
+    if not callback.message:
+        return
+
+    try:
+
+        await send_premium_invoice(
+            bot=bot,
+            chat_id=callback.message.chat.id,
+        )
+
+    except Exception as error:
+
+        await callback.message.answer(
+            "❌ <b>Could not create the payment.</b>\n\n"
+            f"<code>{escape_html(error)}</code>",
+
+            parse_mode="HTML",
+        )
+
+
+# =========================================
+# PRE-CHECKOUT
+# =========================================
+
+@dp.pre_checkout_query()
+async def pre_checkout_handler(
+    query: PreCheckoutQuery,
+):
+    """
+    Verify the Premium invoice before
+    Telegram completes the payment.
+    """
+
+    if query.invoice_payload != (
+        "fraudlens_premium_30_days"
+    ):
+
+        await query.answer(
+            ok=False,
+            error_message=(
+                "Invalid FraudLens payment."
+            ),
+        )
+
+        return
+
+    await query.answer(
+        ok=True
+    )
+
+
+# =========================================
+# SUCCESSFUL PAYMENT
+# =========================================
+
+@dp.message(
+    F.successful_payment
+)
+async def successful_payment_handler(
+    message: Message,
+):
+    """
+    Activate Premium after Telegram confirms
+    a successful Stars payment.
+    """
+
+    user = message.from_user
+
+    payment = message.successful_payment
+
+    if not user or not payment:
+        return
+
+    user_id = user.id
+
+    # =====================================
+    # VERIFY PAYMENT PAYLOAD
+    # =====================================
+
+    if payment.invoice_payload != (
+        "fraudlens_premium_30_days"
+    ):
+
+        await message.answer(
+            "⚠️ Payment received, but the "
+            "payment reference is invalid.\n\n"
+            "Please contact FraudLens support."
+        )
+
+        return
+
+    # =====================================
+    # VERIFY CURRENCY
+    # =====================================
+
+    if payment.currency != "XTR":
+
+        await message.answer(
+            "⚠️ Invalid payment currency detected.\n\n"
+            "Please contact FraudLens support."
+        )
+
+        return
+
+    # =====================================
+    # VERIFY PRICE
+    # =====================================
+
+    if payment.total_amount != PREMIUM_STARS:
+
+        await message.answer(
+            "⚠️ Invalid payment amount detected.\n\n"
+            "Please contact FraudLens support."
+        )
+
+        return
+
+    # =====================================
+    # ACTIVATE PREMIUM
+    # =====================================
+
+    try:
+
+        expiry = activate_premium(
+            user_id=user_id,
+            days=PREMIUM_DAYS,
+        )
+
+    except Exception as error:
+
+        await message.answer(
+            "❌ <b>Payment was received, but "
+            "Premium activation failed.</b>\n\n"
+            "Please contact FraudLens support.\n\n"
+            f"<code>{escape_html(error)}</code>",
+
+            parse_mode="HTML",
+        )
+
+        return
+
+    # =====================================
+    # EXPIRY DISPLAY
+    # =====================================
+
+    if expiry is None:
+
+        expiry_text = "Never (Admin)"
+
+    else:
+
+        expiry_text = expiry.strftime(
+            "%Y-%m-%d %H:%M UTC"
+        )
+
+    # =====================================
+    # SUCCESS MESSAGE
+    # =====================================
+
+    await message.answer(
+        "🎉 <b>Payment successful!</b>\n\n"
+
+        "💎 <b>FraudLens Premium is now active.</b>\n\n"
+
+        f"⭐ Paid: <b>{PREMIUM_STARS} Stars</b>\n"
+        f"📅 Duration: <b>{PREMIUM_DAYS} days</b>\n"
+
+        f"⏳ Expires:\n"
+        f"<code>{escape_html(expiry_text)}</code>\n\n"
+
+        "You now have:\n"
+        "• Unlimited investigations\n"
+        "• Advanced reputation intelligence\n"
+        "• Detailed reports\n"
+        "• QR / Quishing analysis",
+
+        parse_mode="HTML",
+    )
+
+
+# =========================================
+# INVESTIGATE COMMAND
+# =========================================
+
+@dp.message(Command("investigate"))
+async def investigate_handler(
+    message: Message,
+):
+    """
+    Main FraudLens investigation pipeline.
+    """
+
+    user = message.from_user
+
+    if not user:
+        return
+
+    user_id = user.id
+
+    # =====================================
+    # PREMIUM / FREE LIMIT
+    # =====================================
+
+    if not can_investigate(user_id):
+
+        await message.answer(
+            "🚫 <b>Daily investigation limit reached.</b>\n\n"
+
+            "Your Free plan allows "
+            "<b>3 investigations per day</b>.\n\n"
+
+            "💎 Premium provides "
+            "<b>unlimited investigations</b>.\n\n"
+
+            "Use <code>/premium</code> to upgrade.",
+
+            parse_mode="HTML",
+        )
+
+        return
+
+    # =====================================
+    # GET COMMAND TEXT
+    # =====================================
+
+    text = message.text or ""
+
+    parts = text.split(
+        maxsplit=1
+    )
+
+    if len(parts) < 2:
+
+        await message.answer(
+            "🔎 <b>How to use FraudLens:</b>\n\n"
+            "<code>/investigate https://example.com</code>",
+
+            parse_mode="HTML",
+        )
+
+        return
+
+    target = parts[1].strip()
+
+    # =====================================
+    # URL ANALYSIS
+    # =====================================
+
+    try:
+
+        url_result = analyze_url(
+            target
+        )
+
+    except Exception as error:
+
+        await message.answer(
+            "❌ <b>URL analysis failed.</b>\n\n"
+            f"<code>{escape_html(error)}</code>",
+
+            parse_mode="HTML",
+        )
+
+        return
+
+    if not url_result.get(
+        "valid",
+        False,
+    ):
+
+        await message.answer(
+            "❌ I couldn't recognize that as a valid URL.\n\n"
+            "Try:\n"
+            "<code>/investigate https://example.com</code>",
+
+            parse_mode="HTML",
+        )
+
+        return
+
+    domain = url_result.get(
+        "domain"
+    )
+
+    if not domain:
+
+        await message.answer(
+            "❌ The URL does not contain a valid domain.",
+
+            parse_mode="HTML",
+        )
+
+        return
+
+    # =====================================
+    # PROGRESS MESSAGE
+    # =====================================
+
+    progress = await message.answer(
+        "🔎 <b>FraudLens Investigation</b>\n\n"
+
+        f"<b>Target:</b> "
+        f"<code>{escape_html(target)}</code>\n\n"
+
+        "⏳ Collecting intelligence...",
+
+        parse_mode="HTML",
+    )
+
+    # =====================================
+    # DNS INTELLIGENCE
+    # =====================================
+
+    try:
+
+        dns_result = get_dns_records(
+            domain
+        )
+
+    except Exception as error:
+
+        dns_result = {
+            "domain": domain,
+            "a": [],
+            "aaaa": [],
+            "mx": [],
+            "ns": [],
+            "txt": [],
+            "errors": [
+                f"DNS analysis failed: {error}"
+            ],
+        }
+
+    # =====================================
+    # RDAP / DOMAIN INTELLIGENCE
+    # =====================================
+
+    try:
+
+        rdap_result = get_rdap_data(
+            domain
+        )
+
+    except Exception as error:
+
+        rdap_result = {
+            "domain": domain,
+            "found": False,
+            "registrar": None,
+            "created": None,
+            "expires": None,
+            "status": [],
+            "nameservers": [],
+            "error": (
+                f"RDAP analysis failed: {error}"
+            ),
+        }
+
+    # =====================================
+    # WEBSITE INTELLIGENCE
+    # =====================================
+
+    try:
+
+        website_result = analyze_website(
+            target
+        )
+
+    except Exception as error:
+
+        website_result = {
+            "url": target,
+            "reachable": False,
+            "status_code": None,
+            "final_url": None,
+            "redirect_count": 0,
+            "response_time_ms": None,
+            "content_type": None,
+            "title": None,
+            "forms": 0,
+            "password_fields": 0,
+            "payment_keywords": [],
+            "external_domains": [],
+            "errors": [
+                f"Website analysis failed: {error}"
+            ],
+        }
+
+    # =====================================
+    # IMPERSONATION INTELLIGENCE
+    # =====================================
+
+    try:
+
+        impersonation_result = (
+            analyze_impersonation(
+                target
+            )
+        )
+
+    except Exception as error:
+
+        impersonation_result = {
+            "checked": False,
+            "suspicious": False,
+            "brand": None,
+            "domain": domain,
+            "registered_domain": None,
+            "score": 0,
+            "indicators": [],
+            "error": (
+                f"Impersonation analysis failed: "
+                f"{error}"
+            ),
+        }
+
+    # =====================================
+    # REPUTATION INTELLIGENCE
+    # =====================================
+
+    try:
+
+        reputation_result = (
+            reputation_provider.check_url(
+                target
+            )
+        )
+
+    except Exception as error:
+
+        reputation_result = None
+
+        reputation_error = (
+            f"Reputation analysis failed: {error}"
+        )
+
+    else:
+
+        reputation_error = None
+
+    # =====================================
+    # RISK ENGINE
+    # =====================================
+
+    try:
+
+        risk = calculate_risk(
+            url_result=url_result,
+            dns_result=dns_result,
+            rdap_result=rdap_result,
+            website_result=website_result,
+            reputation_result=reputation_result,
+            impersonation_result=impersonation_result,
+        )
+
+    except Exception as error:
+
+        await progress.edit_text(
+            "❌ <b>Risk analysis failed.</b>\n\n"
+            f"<code>{escape_html(error)}</code>",
+
+            parse_mode="HTML",
+        )
+
+        return
+
+    # =====================================
+    # RECORD INVESTIGATION
+    # =====================================
+
+    record_investigation(
+        user_id
+    )
+
+    # =====================================
+    # BASIC RISK VALUES
+    # =====================================
+
+    risk_display = get_risk_display(
+        risk.level
+    )
+
+    score = risk.score
+
+    confidence = risk.confidence
+
+    # =====================================
+    # URL SECTION
+    # =====================================
+
+    url_indicators = (
+        url_result.get(
+            "indicators",
+            [],
+        )
+        or []
+    )
+
+    if url_indicators:
+
+        url_analysis_text = "\n".join(
+            f"• {escape_html(indicator)}"
+            for indicator in url_indicators
+        )
+
+    else:
+
+        url_analysis_text = (
+            "• No basic URL risk indicators detected."
+        )
+
+    https_text = (
+        "Yes"
+        if url_result.get(
+            "uses_https"
+        )
+        else "No"
+    )
+
+    # =====================================
+    # IMPERSONATION SECTION
+    # =====================================
+
+    impersonation_suspicious = (
+        impersonation_result.get(
+            "suspicious",
+            False,
+        )
+    )
+
+    impersonation_brand = (
+        impersonation_result.get(
+            "brand"
+        )
+        or "None"
+    )
+
+    impersonation_indicators = (
+        impersonation_result.get(
+            "indicators",
+            [],
+        )
+        or []
+    )
+
+    if impersonation_suspicious:
+
+        impersonation_status = (
+            "🟠 Possible brand impersonation"
+        )
+
+    else:
+
+        impersonation_status = (
+            "🟢 No obvious brand impersonation"
+        )
+
+    impersonation_indicator_text = (
+        format_list(
+            impersonation_indicators
+        )
+    )
+
+    # =====================================
+    # DOMAIN SECTION
+    # =====================================
+
+    domain_age = calculate_domain_age(
+        rdap_result.get(
+            "created"
+        )
+    )
+
+    registered = (
+        rdap_result.get(
+            "created"
+        )
+        or "Unknown"
+    )
+
+    registrar = (
+        rdap_result.get(
+            "registrar"
+        )
+        or "Unknown"
+    )
+
+    # =====================================
+    # WEBSITE SECTION
+    # =====================================
+
+    website_reachable = (
+        website_result.get(
+            "reachable",
+            False,
+        )
+    )
+
+    if website_reachable:
+
+        status_code = (
+            website_result.get(
+                "status_code"
+            )
+            or "Unknown"
+        )
+
+        website_status = (
+            f"HTTP {escape_html(status_code)}"
+        )
+
+        final_url = (
+            website_result.get(
+                "final_url"
+            )
+            or "Unknown"
+        )
+
+        redirect_count = (
+            website_result.get(
+                "redirect_count",
+                0,
+            )
+        )
+
+        response_time = (
+            website_result.get(
+                "response_time_ms"
+            )
+        )
+
+        if response_time is None:
+
+            response_time_text = "Unknown"
+
+        else:
+
+            response_time_text = (
+                f"{response_time} ms"
+            )
+
+        content_type = (
+            website_result.get(
+                "content_type"
+            )
+            or "Unknown"
+        )
+
+        title = (
+            website_result.get(
+                "title"
+            )
+            or "No title detected"
+        )
+
+    else:
+
+        website_status = "⚠️ Unreachable"
+
+        final_url = "Unknown"
+
+        redirect_count = 0
+
+        response_time_text = "Unknown"
+
+        content_type = "Unknown"
+
+        title = "No title detected"
+
+    forms = website_result.get(
+        "forms",
+        0,
+    )
+
+    password_fields = website_result.get(
+        "password_fields",
+        0,
+    )
+
+    payment_keywords = (
+        website_result.get(
+            "payment_keywords",
+            [],
+        )
+        or []
+    )
+
+    if payment_keywords:
+
+        payment_text = ", ".join(
+            str(keyword)
+            for keyword in payment_keywords
+        )
+
+    else:
+
+        payment_text = "None detected"
+
+    # =====================================
+    # REPUTATION SECTION
+    # =====================================
+
+    if reputation_result is not None:
+
+        reputation_malicious = bool(
+            get_reputation_value(
+                reputation_result,
+                "malicious",
+                False,
+            )
+        )
+
+        reputation_suspicious = bool(
+            get_reputation_value(
+                reputation_result,
+                "suspicious",
+                False,
+            )
+        )
+
+        reputation_confidence = (
+            get_reputation_value(
+                reputation_result,
+                "confidence",
+                "LOW",
+            )
+            or "LOW"
+        )
+
+        reputation_sources = (
+            get_reputation_value(
+                reputation_result,
+                "sources",
+                [],
+            )
+            or []
+        )
+
+        reputation_detections = (
+            get_reputation_value(
+                reputation_result,
+                "detections",
+                [],
+            )
+            or []
+        )
+
+        malicious_count = int(
+            get_reputation_value(
+                reputation_result,
+                "malicious_count",
+                0,
+            )
+            or 0
+        )
+
+        suspicious_count = int(
+            get_reputation_value(
+                reputation_result,
+                "suspicious_count",
+                0,
+            )
+            or 0
+        )
+
+        # =================================
+        # PROVIDER RESULT DISPLAY
+        # =================================
+
+        if reputation_malicious:
+
+            reputation_status = (
+                "🔴 Malicious result"
+            )
+
+            reputation_explanation = (
+                "One or more reputation providers "
+                "reported malicious or phishing activity."
+            )
+
+        elif reputation_suspicious:
+
+            reputation_status = (
+                "🟠 Suspicious result"
+            )
+
+            reputation_explanation = (
+                "Reputation intelligence contains "
+                "a suspicious detection. This does "
+                "not by itself establish that the "
+                "target is fraudulent."
+            )
+
+        else:
+
+            reputation_status = (
+                "🟢 No malicious result"
+            )
+
+            reputation_explanation = (
+                "No malicious or suspicious reputation "
+                "result was returned."
+            )
+
+        reputation_sources_text = (
+            ", ".join(
+                str(source)
+                for source in reputation_sources
+            )
+            if reputation_sources
+            else "None"
+        )
+
+        reputation_detections_text = (
+            format_list(
+                reputation_detections
+            )
+        )
+
+        # =================================
+        # PROVIDER SUMMARY
+        # =================================
+
+        if (
+            malicious_count > 0
+            or suspicious_count > 0
+        ):
+
+            reputation_summary = (
+                f"Malicious engines: "
+                f"{malicious_count}\n"
+                f"Suspicious engines: "
+                f"{suspicious_count}"
+            )
+
+        else:
+
+            reputation_summary = (
+                "No engine detections reported."
+            )
+
+    else:
+
+        reputation_status = (
+            "⚠️ Reputation unavailable"
+        )
+
+        reputation_confidence = "LOW"
+
+        reputation_sources_text = "None"
+
+        reputation_detections_text = (
+            "• Reputation provider unavailable."
+        )
+
+        reputation_explanation = (
+            "No reputation provider result was available."
+        )
+
+        reputation_summary = (
+            "Reputation intelligence unavailable."
+        )
+
+    # =====================================
+    # DNS SECTION
+    # =====================================
+
+    a_records = (
+        dns_result.get(
+            "a",
+            [],
+        )
+        or []
+    )
+
+    mx_records = (
+        dns_result.get(
+            "mx",
+            [],
+        )
+        or []
+    )
+
+    ns_records = (
+        dns_result.get(
+            "ns",
+            [],
+        )
+        or []
+    )
+
+    # =====================================
+    # WHY SECTION
+    # =====================================
+
+    if risk.signals:
+
+        why_lines = []
+
+        for signal in risk.signals:
+
+            why_lines.append(
+                f"• <b>"
+                f"{escape_html(signal.name)} "
+                f"+{signal.points}"
+                f"</b>\n"
+                f"  "
+                f"{escape_html(signal.explanation)}"
+            )
+
+        why_text = "\n".join(
+            why_lines
+        )
+
+    else:
+
+        why_text = (
+            "• No significant risk indicators "
+            "detected by the current rules."
+        )
+
+    # =====================================
+    # ANALYZER STATUS
+    # =====================================
+
+    analyzer_errors = []
+
+    for error in (
+        dns_result.get(
+            "errors",
+            [],
+        )
+        or []
+    ):
+
+        analyzer_errors.append(
+            str(error)
+        )
+
+    rdap_error = rdap_result.get(
+        "error"
+    )
+
+    if rdap_error:
+
+        analyzer_errors.append(
+            str(rdap_error)
+        )
+
+    for error in (
+        website_result.get(
+            "errors",
+            [],
+        )
+        or []
+    ):
+
+        analyzer_errors.append(
+            str(error)
+        )
+
+    impersonation_error = (
+        impersonation_result.get(
+            "error"
+        )
+    )
+
+    if impersonation_error:
+
+        analyzer_errors.append(
+            str(impersonation_error)
+        )
+
+    if reputation_error:
+
+        analyzer_errors.append(
+            reputation_error
+        )
+
+    analyzer_errors = list(
+        dict.fromkeys(
+            analyzer_errors
+        )
+    )
+
+    if analyzer_errors:
+
+        analyzer_status_text = "\n".join(
+            f"• {escape_html(error)}"
+            for error in analyzer_errors
+        )
+
+    else:
+
+        analyzer_status_text = "• None"
+
+    # =====================================
+    # FINAL REPORT
+    # =====================================
+
+    report = (
+        "🔎 <b>FraudLens Investigation</b>\n\n"
+
+        f"<b>Target:</b> "
+        f"<code>{escape_html(target)}</code>\n"
+
+        f"<b>Risk:</b> {risk_display}\n"
+
+        f"<b>Score:</b> {score}/100\n"
+
+        f"<b>Confidence:</b> "
+        f"{escape_html(confidence)}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🔗 <b>URL ANALYSIS</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"{url_analysis_text}\n\n"
+
+        f"<b>HTTPS:</b> "
+        f"{https_text}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🕵️ <b>IMPERSONATION INTELLIGENCE</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"<b>Status:</b> "
+        f"{impersonation_status}\n"
+
+        f"<b>Brand:</b> "
+        f"{escape_html(impersonation_brand)}\n\n"
+
+        "<b>Indicators:</b>\n"
+        f"{impersonation_indicator_text}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n"
+        "📅 <b>DOMAIN INTELLIGENCE</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"<b>Domain age:</b> "
+        f"{domain_age}\n"
+
+        f"<b>Registered:</b> "
+        f"{escape_html(registered)}\n"
+
+        f"<b>Registrar:</b> "
+        f"{escape_html(registrar)}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🌐 <b>WEBSITE INTELLIGENCE</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"<b>Status:</b> "
+        f"{website_status}\n"
+
+        f"<b>Final URL:</b> "
+        f"<code>{escape_html(final_url)}</code>\n"
+
+        f"<b>Redirects:</b> "
+        f"{redirect_count}\n"
+
+        f"<b>Response time:</b> "
+        f"{escape_html(response_time_text)}\n"
+
+        f"<b>Content type:</b> "
+        f"{escape_html(content_type)}\n"
+
+        f"<b>Page title:</b> "
+        f"{escape_html(title)}\n"
+
+        f"<b>Forms:</b> "
+        f"{forms}\n"
+
+        f"<b>Password fields:</b> "
+        f"{password_fields}\n"
+
+        f"<b>Payment keywords:</b> "
+        f"{escape_html(payment_text)}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🛡️ <b>REPUTATION INTELLIGENCE</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"<b>Provider status:</b> "
+        f"{reputation_status}\n"
+
+        f"<b>Provider confidence:</b> "
+        f"{escape_html(str(reputation_confidence).upper())}\n"
+
+        f"<b>Sources:</b> "
+        f"{escape_html(reputation_sources_text)}\n\n"
+
+        f"<b>Engine summary:</b>\n"
+        f"{escape_html(reputation_summary)}\n\n"
+
+        f"<b>Assessment:</b>\n"
+        f"{escape_html(reputation_explanation)}\n\n"
+
+        "<b>Detections:</b>\n"
+        f"{reputation_detections_text}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🌐 <b>DNS INTELLIGENCE</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        "<b>A Records:</b>\n"
+        f"{format_list(a_records)}\n\n"
+
+        "<b>MX Records:</b>\n"
+        f"{format_list(mx_records)}\n\n"
+
+        "<b>Name Servers:</b>\n"
+        f"{format_list(ns_records)}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🧠 <b>WHY?</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"{why_text}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n"
+        "⚙️ <b>ANALYZER STATUS</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"{analyzer_status_text}\n\n"
+
+        "⚠️ <i>FraudLens provides a preliminary "
+        "automated assessment. A risk score is not "
+        "proof that a website is fraudulent or safe.</i>"
+    )
+
+    # =====================================
+    # SEND FINAL REPORT
+    # =====================================
+
+    try:
+
+        await progress.edit_text(
+            report,
+            parse_mode="HTML",
+        )
+
+    except Exception as error:
+
+        try:
+
+            await progress.edit_text(
+                "❌ <b>Failed to generate report.</b>\n\n"
+                f"<code>{escape_html(error)}</code>",
+
+                parse_mode="HTML",
+            )
+
+        except Exception:
+
+            await message.answer(
+                "❌ <b>Failed to generate report.</b>\n\n"
+                f"<code>{escape_html(error)}</code>",
+
+                parse_mode="HTML",
+            )
+
+
+# =========================================
+# START BOT
+# =========================================
+
+async def main():
+    """
+    Start the Telegram bot.
+    """
+
+    print(
+        "========================================"
+    )
+
+    print(
+        "FraudLens is starting..."
+    )
+
+    print(
+        "========================================"
+    )
+
+    await dp.start_polling(
+        bot
+    )
+
+
+if __name__ == "__main__":
+
+    asyncio.run(
+        main()
+    )
