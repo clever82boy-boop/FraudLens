@@ -1,4 +1,6 @@
 import asyncio
+import tempfile
+from pathlib import Path
 from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher, F
@@ -43,6 +45,7 @@ from app.payment.stars import (
     PREMIUM_DAYS,
 )
 
+from app.malware.intelligence import investigate_malware_file
 
 # =========================================
 # CONFIGURATION
@@ -1550,6 +1553,339 @@ async def investigate_handler(
 
                 parse_mode="HTML",
             )
+
+
+# =========================================
+# MALWARE / FILE INVESTIGATION
+# =========================================
+
+MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
+
+
+@dp.message(F.document)
+async def malware_file_handler(
+    message: Message,
+):
+    """
+    Safely analyze a user-uploaded file.
+
+    Files are:
+    - downloaded to a temporary directory
+    - never executed
+    - analyzed using static analysis and hash reputation
+    - deleted after analysis
+    """
+
+    user = message.from_user
+
+    if not user:
+        return
+
+    document = message.document
+
+    if not document:
+        return
+
+    # =====================================
+    # FILE SIZE CHECK
+    # =====================================
+
+    if (
+        document.file_size is not None
+        and document.file_size > MAX_FILE_SIZE
+    ):
+        await message.answer(
+            "🚫 <b>File is too large.</b>\n\n"
+            "FraudLens currently accepts files up to "
+            "<b>20 MB</b> for malware analysis.",
+            parse_mode="HTML",
+        )
+        return
+
+    filename = (
+        document.file_name
+        or "uploaded_file"
+    )
+
+    progress = await message.answer(
+        "🛡️ <b>FraudLens Malware Analysis</b>\n\n"
+        f"<b>File:</b> "
+        f"<code>{escape_html(filename)}</code>\n\n"
+        "⏳ Downloading and analyzing file...\n\n"
+        "The file will not be executed.",
+        parse_mode="HTML",
+    )
+
+    temp_path: Path | None = None
+
+    try:
+        # =================================
+        # CREATE TEMPORARY FILE
+        # =================================
+
+        with tempfile.NamedTemporaryFile(
+            prefix="fraudlens_",
+            suffix=".upload",
+            delete=False,
+        ) as temp_file:
+
+            temp_path = Path(
+                temp_file.name
+            )
+
+        # =================================
+        # DOWNLOAD FROM TELEGRAM
+        # =================================
+
+        telegram_file = await bot.get_file(
+            document.file_id
+        )
+
+        if not telegram_file.file_path:
+            raise RuntimeError(
+                "Telegram did not provide a file path."
+            )
+
+        await bot.download_file(
+            telegram_file.file_path,
+            destination=temp_path,
+        )
+
+        # =================================
+        # DEFENSIVE SIZE CHECK
+        # =================================
+
+        actual_size = temp_path.stat().st_size
+
+        if actual_size > MAX_FILE_SIZE:
+            raise ValueError(
+                "Downloaded file exceeds the 20 MB limit."
+            )
+
+        # =================================
+        # MALWARE INTELLIGENCE
+        # =================================
+
+        result = investigate_malware_file(
+            temp_path
+        )
+
+        if not isinstance(
+            result,
+            dict,
+        ):
+            raise RuntimeError(
+                "Malware analyzer returned invalid data."
+            )
+
+        verdict = result.get(
+            "verdict",
+            {},
+        )
+
+        if not isinstance(
+            verdict,
+            dict,
+        ):
+            verdict = {}
+
+        status = str(
+            verdict.get(
+                "status",
+                result.get(
+                    "status",
+                    "UNKNOWN",
+                ),
+            )
+            or "UNKNOWN"
+        ).upper()
+
+        confidence = str(
+            verdict.get(
+                "confidence",
+                "LOW",
+            )
+            or "LOW"
+        ).upper()
+
+        score = verdict.get(
+            "score",
+            0,
+        )
+
+        reasons = verdict.get(
+            "reasons",
+            [],
+        )
+
+        if not isinstance(
+            reasons,
+            list,
+        ):
+            reasons = [str(reasons)]
+
+        reasons = [
+            str(reason).strip()
+            for reason in reasons
+            if str(reason).strip()
+        ]
+
+        sha256 = str(
+            result.get(
+                "sha256",
+                result.get(
+                    "hashes",
+                    {}
+                ).get(
+                    "sha256",
+                    "",
+                )
+                if isinstance(
+                    result.get(
+                        "hashes",
+                        {},
+                    ),
+                    dict,
+                )
+                else "",
+            )
+            or ""
+        )
+
+        file_type = str(
+            result.get(
+                "file_type",
+                "Unknown",
+            )
+            or "Unknown"
+        )
+
+        static_score = result.get(
+            "static_score",
+            verdict.get(
+                "static_score",
+                0,
+            ),
+        )
+
+        malicious_count = verdict.get(
+            "malicious_count",
+            result.get(
+                "reputation",
+                {},
+            ).get(
+                "malicious_count",
+                0,
+            )
+            if isinstance(
+                result.get(
+                    "reputation",
+                    {},
+                ),
+                dict,
+            )
+            else 0,
+        )
+
+        suspicious_count = verdict.get(
+            "suspicious_count",
+            result.get(
+                "reputation",
+                {},
+            ).get(
+                "suspicious_count",
+                0,
+            )
+            if isinstance(
+                result.get(
+                    "reputation",
+                    {},
+                ),
+                dict,
+            )
+            else 0,
+        )
+
+        if status == "MALICIOUS":
+            icon = "🔴"
+
+        elif status == "SUSPICIOUS":
+            icon = "🟠"
+
+        elif status == "CLEAN":
+            icon = "🟢"
+
+        else:
+            icon = "⚪"
+
+        response = (
+            f"{icon} <b>Malware Analysis Result</b>\n\n"
+            f"<b>File:</b> "
+            f"<code>{escape_html(filename)}</code>\n"
+            f"<b>Type:</b> "
+            f"<code>{escape_html(file_type)}</code>\n"
+            f"<b>Status:</b> "
+            f"<b>{escape_html(status)}</b>\n"
+            f"<b>Confidence:</b> "
+            f"{escape_html(confidence)}\n"
+            f"<b>Score:</b> "
+            f"<code>{escape_html(score)}</code>\n"
+            f"<b>Static score:</b> "
+            f"<code>{escape_html(static_score)}</code>\n\n"
+            f"<b>Malicious detections:</b> "
+            f"{escape_html(malicious_count)}\n"
+            f"<b>Suspicious detections:</b> "
+            f"{escape_html(suspicious_count)}\n"
+        )
+
+        if sha256:
+            response += (
+                "\n<b>SHA-256:</b>\n"
+                f"<code>{escape_html(sha256)}</code>\n"
+            )
+
+        if reasons:
+            response += "\n<b>Reasons:</b>\n"
+
+            for reason in reasons[:8]:
+                response += (
+                    f"• {escape_html(reason)}\n"
+                )
+
+        response += (
+            "\n⚠️ <i>This is an automated static "
+            "assessment. The file was not executed.</i>"
+        )
+
+        await progress.edit_text(
+            response,
+            parse_mode="HTML",
+        )
+
+    except Exception as error:
+
+        await progress.edit_text(
+            "❌ <b>Malware analysis failed.</b>\n\n"
+            f"<code>{escape_html(error)}</code>\n\n"
+            "The uploaded file was not executed.",
+            parse_mode="HTML",
+        )
+
+    finally:
+
+        # =================================
+        # ALWAYS DELETE TEMPORARY FILE
+        # =================================
+
+        if temp_path is not None:
+
+            try:
+                temp_path.unlink(
+                    missing_ok=True
+                )
+
+            except OSError:
+                pass
 
 
 # =========================================
