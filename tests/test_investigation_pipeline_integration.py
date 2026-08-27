@@ -4,6 +4,181 @@ import sys
 import tempfile
 from pathlib import Path
 
+# ============================================================
+# MALWARE INTEGRATION
+# ============================================================
+
+def test_malware_target_integration() -> None:
+    """
+    A file with a malware/executable extension must
+    enter the malware investigation pipeline.
+    """
+
+    with tempfile.TemporaryDirectory() as directory:
+
+        file_path = (
+            Path(directory)
+            / "test.exe"
+        )
+
+        file_path.write_bytes(
+            b"MZ"
+            + b"\x00" * 100
+        )
+
+        result = investigate_target(
+            str(file_path)
+        )
+
+    assert (
+        result["checked"] is True
+        and result["target_type"] == "malware"
+        and "score" in result
+        and "level" in result
+        and "confidence" in result
+        and isinstance(
+            result["indicators"],
+            list,
+        )
+        and isinstance(
+            result["errors"],
+            list,
+        )
+    )
+
+
+def test_malware_extension_signature_mismatch() -> None:
+    """
+    An executable extension containing a PDF signature
+    must be routed to malware analysis and expose the
+    extension/signature mismatch.
+    """
+
+    with tempfile.TemporaryDirectory() as directory:
+
+        file_path = (
+            Path(directory)
+            / "fake.exe"
+        )
+
+        file_path.write_bytes(
+            b"%PDF-1.7 FraudLens test"
+        )
+
+        result = investigate_target(
+            str(file_path)
+        )
+
+    assert (
+        result["checked"] is True
+        and result["target_type"] == "malware"
+        and any(
+            "extension" in indicator.lower()
+            and "signature" in indicator.lower()
+            for indicator in result["indicators"]
+        )
+    )
+
+def test_document_extension_executable_signature_mismatch() -> None:
+    """
+    A document extension containing an executable signature
+    must be routed to malware analysis and expose the
+    extension/signature mismatch.
+    """
+
+    with tempfile.TemporaryDirectory() as directory:
+
+        file_path = (
+            Path(directory)
+            / "fake.pdf"
+        )
+
+        file_path.write_bytes(
+            b"MZ"
+            + b"\x00" * 100
+        )
+
+        result = investigate_target(
+            str(file_path)
+        )
+
+    assert (
+        result["checked"] is True
+        and result["target_type"] == "malware"
+        and any(
+            "document extension" in indicator.lower()
+            and "executable" in indicator.lower()
+            and "signature" in indicator.lower()
+            for indicator in result["indicators"]
+        )
+    )
+
+
+def test_unsupported_text_file_does_not_enter_malware_pipeline() -> None:
+    """
+    Suspicious content inside an unsupported .txt file
+    must not cause malware routing.
+    """
+
+    with tempfile.TemporaryDirectory() as directory:
+
+        file_path = (
+            Path(directory)
+            / "suspicious.txt"
+        )
+
+        file_path.write_text(
+            "powershell cmd.exe "
+            "https://example.com",
+            encoding="utf-8",
+        )
+
+        result = investigate_target(
+            str(file_path)
+        )
+
+    assert (
+        result["checked"] is False
+        and result["target_type"] is None
+        and len(result["errors"]) > 0
+    )
+
+
+def test_minimal_pe_signature_does_not_crash() -> None:
+    """
+    A minimal MZ file is not necessarily a valid PE,
+    but the static malware pipeline must handle it
+    without crashing.
+    """
+
+    with tempfile.TemporaryDirectory() as directory:
+
+        file_path = (
+            Path(directory)
+            / "minimal.exe"
+        )
+
+        file_path.write_bytes(
+            b"MZ"
+            + b"\x00" * 100
+        )
+
+        result = investigate_target(
+            str(file_path)
+        )
+
+    assert (
+        isinstance(result, dict)
+        and result["target_type"] == "malware"
+        and "score" in result
+        and "level" in result
+        and "confidence" in result
+        and isinstance(
+            result["errors"],
+            list,
+        )
+    )
+
 
 # ============================================================
 # PROJECT ROOT

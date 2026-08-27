@@ -82,6 +82,28 @@ def _safe_int(
     except Exception:
         return default
 
+def _safe_float(
+    value: Any,
+    default: float = 0.0,
+) -> float:
+    """
+    Safely convert a value to a float.
+
+    Invalid values never raise exceptions.
+    """
+
+    if value is None:
+        return default
+
+    try:
+        return float(value)
+
+    except (TypeError, ValueError):
+        return default
+
+    except Exception:
+        return default
+
 
 def _clamp_score(
     score: Any,
@@ -109,11 +131,13 @@ def _unique_strings(
     values: Any,
 ) -> list[str]:
     """
-    Remove duplicate string values while
-    preserving their original order.
+    Remove duplicate string values while preserving order.
+
+    Hostile or malformed iterables must never escape
+    an exception into the investigation pipeline.
     """
 
-    if not values:
+    if values is None:
         return []
 
     if isinstance(
@@ -125,20 +149,35 @@ def _unique_strings(
     try:
         iterator = iter(values)
 
-    except TypeError:
+    except Exception:
         return []
 
     result: list[str] = []
     seen: set[str] = set()
 
-    for value in iterator:
+    while True:
+
+        try:
+            value = next(iterator)
+
+        except StopIteration:
+            break
+
+        except Exception:
+            # A hostile iterator must not crash
+            # investigation normalization.
+            break
 
         if value is None:
             continue
 
-        text = _safe_string(
-            value
-        )
+        try:
+            text = _safe_string(
+                value
+            )
+
+        except Exception:
+            continue
 
         if not text:
             continue
@@ -356,24 +395,42 @@ def _normalize_url_result(
     analysis: dict[str, Any],
 ) -> dict[str, Any]:
     """
-    Normalize an existing URL risk result into
-    the unified FraudLens result structure.
+    Normalize URL investigation results into the
+    unified FraudLens result structure.
 
-    RiskEngine returns RiskSignal objects through
-    the `signals` field.
+    Supports both:
 
-    Those signals are converted into:
+        1. Complete URL pipeline results containing
+           a nested "risk" dictionary.
 
-        indicators
-        explanations
-
-    so the unified investigation result does not
-    lose evidence collected by the risk engine.
+        2. Direct RiskEngine-style results containing
+           score, level, confidence, indicators,
+           explanations, and signals at the top level.
     """
+
+    # ========================================================
+    # DETERMINE RISK SOURCE
+    # ========================================================
+
+    risk = analysis.get(
+        "risk"
+    )
+
+    if isinstance(
+        risk,
+        dict,
+    ):
+        risk_source = risk
+    else:
+        risk_source = analysis
+
+    # ========================================================
+    # SCORE
+    # ========================================================
 
     score = _clamp_score(
         _safe_int(
-            analysis.get(
+            risk_source.get(
                 "score",
                 0,
             )
@@ -381,37 +438,33 @@ def _normalize_url_result(
     )
 
     # ========================================================
-    # EXTRACT RISK SIGNALS
+    # RISK SIGNALS
     # ========================================================
 
     (
         signal_indicators,
         signal_explanations,
     ) = _extract_risk_signals(
-        analysis
+        risk_source
     )
 
     # ========================================================
-    # PRESERVE EXISTING INDICATORS
+    # EXISTING INDICATORS
     # ========================================================
 
     existing_indicators = _unique_strings(
-        analysis.get(
+        risk_source.get(
             "indicators",
             [],
         )
     )
 
     existing_explanations = _unique_strings(
-        analysis.get(
+        risk_source.get(
             "explanations",
             [],
         )
     )
-
-    # ========================================================
-    # MERGE EVIDENCE
-    # ========================================================
 
     indicators = _unique_strings(
         signal_indicators
@@ -427,30 +480,136 @@ def _normalize_url_result(
     # RESULT
     # ========================================================
 
-    return {
+    result = {
         "checked": True,
         "target_type": "url",
         "score": score,
         "level": _normalize_level(
-            analysis.get(
+            risk_source.get(
                 "level"
             ),
             score,
         ),
         "confidence": _normalize_confidence(
-            analysis.get(
+            risk_source.get(
                 "confidence"
             )
         ),
         "indicators": indicators,
         "explanations": explanations,
         "errors": _unique_strings(
-            analysis.get(
+            risk_source.get(
                 "errors",
                 [],
             )
         ),
     }
+
+    # ========================================================
+    # PRESERVE COMPLETE PIPELINE INTELLIGENCE
+    # ========================================================
+    #
+    # These fields exist when the full URL pipeline calls
+    # investigate(). They must remain available.
+    #
+    # Direct RiskEngine-style input does not contain them,
+    # so empty defaults are used.
+    # ========================================================
+
+    result["url"] = (
+        analysis.get(
+            "url",
+            {},
+        )
+        if isinstance(
+            analysis.get(
+                "url",
+                {},
+            ),
+            dict,
+        )
+        else {}
+    )
+
+    result["dns"] = (
+        analysis.get(
+            "dns",
+            {},
+        )
+        if isinstance(
+            analysis.get(
+                "dns",
+                {},
+            ),
+            dict,
+        )
+        else {}
+    )
+
+    result["rdap"] = (
+        analysis.get(
+            "rdap",
+            {},
+        )
+        if isinstance(
+            analysis.get(
+                "rdap",
+                {},
+            ),
+            dict,
+        )
+        else {}
+    )
+
+    result["website"] = (
+        analysis.get(
+            "website",
+            {},
+        )
+        if isinstance(
+            analysis.get(
+                "website",
+                {},
+            ),
+            dict,
+        )
+        else {}
+    )
+
+    result["reputation"] = analysis.get(
+        "reputation"
+    )
+
+    result["impersonation"] = (
+        analysis.get(
+            "impersonation",
+            {},
+        )
+        if isinstance(
+            analysis.get(
+                "impersonation",
+                {},
+            ),
+            dict,
+        )
+        else {}
+    )
+
+    # ========================================================
+    # PRESERVE RISK OBJECT
+    # ========================================================
+
+    if isinstance(
+        analysis.get(
+            "risk"
+        ),
+        dict,
+    ):
+        result["risk"] = analysis["risk"]
+    else:
+        result["risk"] = {}
+
+    return result
 
 
 # ============================================================
@@ -1031,12 +1190,12 @@ def _normalize_malware_result(
             )
         ),
 
-        "entropy": float(
+        "entropy": _safe_float(
             analysis.get(
                 "entropy",
                 0.0,
-            )
-            or 0.0
+            ),
+            0.0,
         ),
 
         # ----------------------------------------------------
@@ -1243,20 +1402,7 @@ def investigate(
         )
 
     # ========================================================
-    # ANALYSIS VALIDATION
-    # ========================================================
-
-    if analysis is None:
-
-        return _error_result(
-            target_type=normalized_target_type,
-            message=(
-                "No analysis result was provided."
-            ),
-        )
-
-    # ========================================================
-    # DICTIONARY SUPPORT
+    # ANALYSIS TYPE VALIDATION
     # ========================================================
 
     if not isinstance(
@@ -1264,8 +1410,31 @@ def investigate(
         dict,
     ):
 
-        # Support dataclass-style engine results
-        # without modifying the existing engines.
+        return _error_result(
+            target_type=normalized_target_type,
+            message=(
+                "Analysis result must be a dictionary."
+            ),
+        )
+
+    # ========================================================
+    # ANALYSIS NORMALIZATION
+    # ========================================================
+    #
+    # Accept dictionaries directly.
+    #
+    # Also accept dataclass-style / object results and convert
+    # them safely before normalization.
+    #
+    # The unified layer is the final normalization boundary,
+    # so it should not unnecessarily reject valid engine-style
+    # result objects.
+    # ========================================================
+
+    if not isinstance(
+        analysis,
+        dict,
+    ):
 
         if hasattr(
             analysis,
@@ -1297,6 +1466,19 @@ def investigate(
                     "or dataclass-style object."
                 ),
             )
+
+    if not isinstance(
+        analysis,
+        dict,
+    ):
+
+        return _error_result(
+            target_type=normalized_target_type,
+            message=(
+                "Analysis result could not be normalized "
+                "into a dictionary."
+            ),
+        )
 
     # ========================================================
     # URL

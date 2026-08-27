@@ -99,8 +99,48 @@ def analyze_url(url: str) -> dict:
 
     domain = domain.lower().rstrip(".")
 
+    # =========================================
+    # HOSTNAME VALIDATION
+    # =========================================
+
+    hostname_parts = domain.split(".")
+
+    if any(
+        not part
+        for part in hostname_parts
+    ):
+        result["indicators"].append(
+            "Invalid hostname"
+        )
+        return result
+
+    for part in hostname_parts:
+        if (
+            part.startswith("-")
+            or part.endswith("-")
+            or not all(
+                character.isalnum()
+                or character == "-"
+                for character in part
+            )
+        ):
+            result["indicators"].append(
+                "Invalid hostname"
+            )
+            return result
+
+    if not any(
+        character.isalnum()
+        for character in domain
+    ):
+        result["indicators"].append(
+            "Invalid hostname"
+        )
+        return result
+
     result["valid"] = True
     result["domain"] = domain
+
 
     # =========================================
     # HTTPS

@@ -1,8 +1,12 @@
+from __future__ import annotations
+
 import time
 from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
+
+from app.security.network import UnsafeNetworkTarget, validate_url
 
 
 USER_AGENT = (
@@ -11,9 +15,49 @@ USER_AGENT = (
 )
 
 
+def _safe_url(value: str) -> str:
+    """
+    Validate the initial URL before any network connection.
+    """
+
+    if not isinstance(value, str):
+        raise UnsafeNetworkTarget(
+            "Website URL must be a string."
+        )
+
+    value = value.strip()
+
+    if not value:
+        raise UnsafeNetworkTarget(
+            "Website URL is empty."
+        )
+
+    parsed = urlparse(value)
+
+    if parsed.scheme.lower() not in (
+        "http",
+        "https",
+    ):
+        raise UnsafeNetworkTarget(
+            "Only HTTP and HTTPS targets are allowed."
+        )
+
+    if not parsed.hostname:
+        raise UnsafeNetworkTarget(
+            "Website URL has no hostname."
+        )
+
+    validate_url(value)
+
+    return value
+
+
 def analyze_website(url: str) -> dict:
     """
     Perform passive analysis of a publicly accessible webpage.
+
+    Network access is restricted to publicly routable destinations.
+    Redirects are followed only when the destination is also safe.
 
     This analyzer does not:
     - submit forms
@@ -43,23 +87,69 @@ def analyze_website(url: str) -> dict:
     }
 
     try:
+        initial_url = _safe_url(url)
+
         start_time = time.perf_counter()
 
         with httpx.Client(
             headers=headers,
             timeout=10,
-            follow_redirects=True,
+            follow_redirects=False,
         ) as client:
 
-            response = client.get(url)
+            current_url = initial_url
+            redirect_count = 0
+
+            while True:
+                # ------------------------------------------------
+                # Validate EVERY destination before connecting.
+                # ------------------------------------------------
+
+                validate_url(current_url)
+
+                response = client.get(
+                    current_url,
+                )
+
+                # ------------------------------------------------
+                # REDIRECT HANDLING
+                # ------------------------------------------------
+
+                if response.is_redirect:
+                    location = response.headers.get(
+                        "location"
+                    )
+
+                    if not location:
+                        break
+
+                    next_url = urljoin(
+                        current_url,
+                        location,
+                    )
+
+                    # Validate the redirect destination before
+                    # another request can occur.
+                    validate_url(next_url)
+
+                    redirect_count += 1
+
+                    if redirect_count > 20:
+                        raise UnsafeNetworkTarget(
+                            "Website exceeded the maximum redirect limit."
+                        )
+
+                    current_url = next_url
+                    continue
+
+                break
 
         end_time = time.perf_counter()
 
         result["reachable"] = True
         result["status_code"] = response.status_code
         result["final_url"] = str(response.url)
-
-        result["redirect_count"] = len(response.history)
+        result["redirect_count"] = redirect_count
 
         result["response_time_ms"] = round(
             (end_time - start_time) * 1000
@@ -69,7 +159,10 @@ def analyze_website(url: str) -> dict:
             response.headers.get("content-type")
         )
 
-        # Only parse HTML responses.
+        # --------------------------------------------------------
+        # ONLY PARSE HTML
+        # --------------------------------------------------------
+
         if "text/html" not in (
             result["content_type"] or ""
         ).lower():
@@ -80,26 +173,26 @@ def analyze_website(url: str) -> dict:
             "html.parser",
         )
 
-        # -------------------------------
-        # Page title
-        # -------------------------------
+        # --------------------------------------------------------
+        # PAGE TITLE
+        # --------------------------------------------------------
 
         if soup.title and soup.title.string:
             result["title"] = (
                 soup.title.string.strip()[:200]
             )
 
-        # -------------------------------
-        # Forms
-        # -------------------------------
+        # --------------------------------------------------------
+        # FORMS
+        # --------------------------------------------------------
 
         forms = soup.find_all("form")
 
         result["forms"] = len(forms)
 
-        # -------------------------------
-        # Password fields
-        # -------------------------------
+        # --------------------------------------------------------
+        # PASSWORD FIELDS
+        # --------------------------------------------------------
 
         password_fields = soup.find_all(
             "input",
@@ -110,9 +203,9 @@ def analyze_website(url: str) -> dict:
             password_fields
         )
 
-        # -------------------------------
-        # Payment keywords
-        # -------------------------------
+        # --------------------------------------------------------
+        # PAYMENT KEYWORDS
+        # --------------------------------------------------------
 
         page_text = soup.get_text(
             " ",
@@ -138,12 +231,14 @@ def analyze_website(url: str) -> dict:
             if term in page_text
         ]
 
-        # -------------------------------
-        # External domains
-        # -------------------------------
+        # --------------------------------------------------------
+        # EXTERNAL DOMAINS
+        # --------------------------------------------------------
 
         base_domain = (
-            urlparse(str(response.url))
+            urlparse(
+                str(response.url)
+            )
             .netloc
             .lower()
         )
@@ -151,16 +246,27 @@ def analyze_website(url: str) -> dict:
         external_domains = set()
 
         for tag in soup.find_all(
-            ["a", "script", "iframe", "img", "link"]
+            [
+                "a",
+                "script",
+                "iframe",
+                "img",
+                "link",
+            ]
         ):
 
             attribute = (
                 "href"
-                if tag.name in ["a", "link"]
+                if tag.name in [
+                    "a",
+                    "link",
+                ]
                 else "src"
             )
 
-            value = tag.get(attribute)
+            value = tag.get(
+                attribute
+            )
 
             if not value:
                 continue
@@ -195,6 +301,11 @@ def analyze_website(url: str) -> dict:
         result["external_domains"] = sorted(
             external_domains
         )[:30]
+
+    except UnsafeNetworkTarget as error:
+        result["errors"].append(
+            f"Unsafe network target blocked: {error}"
+        )
 
     except httpx.TimeoutException:
         result["errors"].append(

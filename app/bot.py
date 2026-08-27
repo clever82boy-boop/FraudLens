@@ -1,5 +1,4 @@
 import asyncio
-import os
 from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher, F
@@ -10,7 +9,11 @@ from aiogram.types import (
     Message,
     PreCheckoutQuery,
 )
-from dotenv import load_dotenv
+
+from app.config import (
+    TELEGRAM_BOT_TOKEN,
+    validate_required_configuration,
+)
 
 from app.analyzers.url import analyze_url
 from app.analyzers.domain import get_dns_records
@@ -45,16 +48,11 @@ from app.payment.stars import (
 # CONFIGURATION
 # =========================================
 
-load_dotenv()
+validate_required_configuration()
 
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-
-if not TOKEN:
-    raise RuntimeError(
-        "TELEGRAM_BOT_TOKEN is missing from .env"
-    )
-
-bot = Bot(token=TOKEN)
+bot = Bot(
+    token=TELEGRAM_BOT_TOKEN
+)
 
 dp = Dispatcher()
 

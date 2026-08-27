@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from concurrent.futures import ThreadPoolExecutor
 
 
 # ============================================================
@@ -21,17 +22,6 @@ DOCUMENT_EXTENSIONS = {
 
 # ============================================================
 # SUPPORTED MALWARE / EXECUTABLE EXTENSIONS
-# ============================================================
-#
-# These extensions identify files that should enter the
-# malware-intelligence pipeline.
-#
-# IMPORTANT:
-# Extension detection does NOT mean the file is malicious.
-# It only determines which analyzer should inspect it.
-#
-# The malware engine itself performs static analysis and
-# NEVER executes the file.
 # ============================================================
 
 MALWARE_EXTENSIONS = {
@@ -67,103 +57,80 @@ MALWARE_EXTENSIONS = {
 
 
 # ============================================================
+# FILE SIGNATURES
+# ============================================================
+
+FILE_SIGNATURES = (
+    (
+        b"MZ",
+        "malware",
+    ),
+    (
+        b"\x7fELF",
+        "malware",
+    ),
+    (
+        b"%PDF-",
+        "document",
+    ),
+    (
+        b"\x89PNG\r\n\x1a\n",
+        "document",
+    ),
+    (
+        b"\xff\xd8\xff",
+        "document",
+    ),
+    (
+        b"GIF87a",
+        "document",
+    ),
+    (
+        b"GIF89a",
+        "document",
+    ),
+)
+
+
+# ============================================================
 # HELPERS
 # ============================================================
 
-def _safe_target(value: Any) -> str:
-    if value is None:
+def _safe_target(
+    target: Any,
+) -> str:
+    """
+    Safely convert an investigation target into a clean string.
+
+    Invalid values never raise exceptions.
+    """
+
+    if target is None:
         return ""
 
     try:
-        return str(value).strip()
+        value = str(target).strip()
     except Exception:
         return ""
 
-
-def _looks_like_url(target: str) -> bool:
-    value = target.strip().lower()
-
-    if not value:
-        return False
-
-    if value.startswith("http://"):
-        return True
-
-    if value.startswith("https://"):
-        return True
-
-    # Domain-style target such as example.com
-    if (
-        "." in value
-        and " " not in value
-        and not value.startswith("/")
-    ):
-        return True
-
-    return False
-
-
-def _looks_like_document(target: str) -> bool:
-    try:
-        return (
-            Path(target).suffix.lower()
-            in DOCUMENT_EXTENSIONS
-        )
-    except Exception:
-        return False
-
-
-def _looks_like_malware_target(target: str) -> bool:
-    """
-    Determine whether a target should enter the
-    malware-intelligence pipeline.
-
-    This checks the filename extension only.
-
-    It does NOT execute the file and does NOT
-    determine whether the file is malicious.
-    """
-
-    try:
-        return (
-            Path(target).suffix.lower()
-            in MALWARE_EXTENSIONS
-        )
-
-    except Exception:
-        return False
-
-
-def _unique_strings(values: Any) -> list[str]:
-    if not values:
-        return []
-
-    if isinstance(values, str):
-        values = [values]
-
-    result: list[str] = []
-    seen: set[str] = set()
-
-    for value in values:
-
-        if value is None:
-            continue
-
-        text = str(value).strip()
-
-        if not text or text in seen:
-            continue
-
-        seen.add(text)
-        result.append(text)
-
-    return result
+    return value
 
 
 def _error_result(
     message: str,
     target_type: str | None = None,
 ) -> dict[str, Any]:
+    """
+    Return a stable structured error result.
+
+    Investigation failures must never escape as uncaught
+    exceptions from the main pipeline.
+    """
+
+    try:
+        error_message = str(message)
+    except Exception:
+        error_message = "Unknown investigation error."
 
     return {
         "checked": False,
@@ -173,29 +140,240 @@ def _error_result(
         "confidence": "LOW",
         "indicators": [],
         "explanations": [],
-        "errors": [message],
+        "errors": [
+            error_message,
+        ],
     }
 
+
+def _looks_like_document(
+    target: str,
+) -> bool:
+    """
+    Determine whether a target has a supported document extension.
+
+    This is extension-based fallback detection only.
+
+    Existing file signatures are checked separately and take
+    precedence over extensions.
+    """
+
+    value = _safe_target(target)
+
+    if not value:
+        return False
+
+    lowered = value.lower()
+
+    try:
+        path = Path(value)
+        suffix = path.suffix.lower()
+    except Exception:
+        return False
+
+    return suffix in DOCUMENT_EXTENSIONS
+
+
+def _looks_like_malware_target(
+    target: str,
+) -> bool:
+    """
+    Determine whether a target has a supported executable or
+    script extension.
+
+    This does NOT mean the file is malicious.
+
+    The .com extension is deliberately excluded because .com
+    is also a normal domain TLD and must not cause targets such
+    as example.com to enter the malware pipeline.
+    """
+
+    value = _safe_target(target)
+
+    if not value:
+        return False
+
+    try:
+        suffix = Path(value).suffix.lower()
+    except Exception:
+        return False
+
+    if suffix == ".com":
+        return False
+
+    return suffix in MALWARE_EXTENSIONS
+
+
+def _looks_like_url(
+    target: str,
+) -> bool:
+    """
+    Determine whether a target looks like a supported URL
+    or bare domain.
+
+    Explicit HTTP/HTTPS URLs are accepted.
+
+    Bare domains such as:
+
+        example.com
+        google.com
+
+    are accepted.
+
+    Local paths and obvious file targets are rejected.
+
+    This function does not determine whether a URL is safe.
+    It only determines whether the target has URL-like syntax.
+    """
+
+    value = _safe_target(target).lower()
+
+    if not value:
+        return False
+
+    # --------------------------------------------------------
+    # EXPLICIT HTTP / HTTPS URL
+    # --------------------------------------------------------
+
+    if value.startswith("http://"):
+        return True
+
+    if value.startswith("https://"):
+        return True
+
+    # --------------------------------------------------------
+    # LOCAL / FILE PATHS
+    # --------------------------------------------------------
+
+    if value.startswith("/"):
+        return False
+
+    if value.startswith("./"):
+        return False
+
+    if value.startswith("../"):
+        return False
+
+    # Windows-style path
+    if ":\\" in value:
+        return False
+
+    # --------------------------------------------------------
+    # WHITESPACE
+    # --------------------------------------------------------
+
+    if any(char.isspace() for char in value):
+        return False
+
+
+    # --------------------------------------------------------
+    # BARE DOMAIN
+    # --------------------------------------------------------
+
+    if "." not in value:
+        return False
+
+    # Bare domains cannot contain path separators.
+    if "/" in value:
+        return False
+
+    parts = value.split(".")
+
+    if len(parts) < 2:
+        return False
+
+    if any(not part for part in parts):
+        return False
+
+    # --------------------------------------------------------
+    # TLD
+    # --------------------------------------------------------
+
+    tld = parts[-1]
+
+    if not tld.isalpha():
+        return False
+
+    # --------------------------------------------------------
+    # HOSTNAME LABELS
+    # --------------------------------------------------------
+
+    for part in parts:
+
+        if not all(
+            char.isalnum() or char == "-"
+            for char in part
+        ):
+            return False
+
+        if part.startswith("-"):
+            return False
+
+        if part.endswith("-"):
+            return False
+
+    # --------------------------------------------------------
+    # KNOWN FILE EXTENSIONS
+    # --------------------------------------------------------
+    #
+    # IMPORTANT:
+    #
+    # .com is deliberately excluded because:
+    #
+    #     example.com
+    #
+    # is a domain, not a malware target.
+    # --------------------------------------------------------
+
+    filename_extensions = (
+        DOCUMENT_EXTENSIONS
+        | (MALWARE_EXTENSIONS - {".com"})
+        | {
+            ".txt",
+            ".zip",
+            ".rar",
+            ".7z",
+            ".gz",
+            ".tar",
+            ".csv",
+            ".json",
+            ".xml",
+            ".html",
+            ".htm",
+            ".log",
+            ".bak",
+            ".tmp",
+        }
+    )
+
+    try:
+        suffix = Path(value).suffix.lower()
+    except Exception:
+        return False
+
+    if suffix in filename_extensions:
+        return False
+
+    return True
+
 # ============================================================
-# TARGET TYPE
+# FILE SIGNATURE DETECTION
 # ============================================================
 
-def detect_target_type(
-    target: Any,
+def _detect_file_signature(
+    target: str,
 ) -> str | None:
     """
-    Determine the correct FraudLens investigation pipeline.
+    Determine the investigation target type from the
+    actual file signature.
 
-    Priority:
+    The authoritative file-type detector lives in
+    app.malware.static.
 
-        1. Explicit URL
-        2. Document
-        3. Malware file
-        4. Domain-style URL
+    This function only maps the detected file type to
+    FraudLens investigation categories.
 
-    The .com extension is special because .com can be
-    both a legitimate domain suffix and a DOS executable
-    extension.
+    Files are never executed.
     """
 
     value = _safe_target(target)
@@ -203,54 +381,171 @@ def detect_target_type(
     if not value:
         return None
 
+    try:
+        from app.malware.static import (
+            detect_file_type,
+        )
+
+    except Exception:
+        return None
+
+    try:
+        file_type = detect_file_type(
+            value
+        )
+
+    except Exception:
+        return None
+
+    if file_type in {
+        "PE Executable",
+        "ELF Executable",
+    }:
+        return "malware"
+
+    if file_type in {
+        "PDF Document",
+        "PNG Image",
+        "JPEG Image",
+        "GIF Image",
+    }:
+        return "document"
+
+    return None
+
+
+# ============================================================
+# EXTENSION / SIGNATURE MISMATCH
+# ============================================================
+
+def _has_malware_extension_signature_mismatch(
+    target: str,
+) -> bool:
+    """
+    Detect a malware-looking filename whose actual signature
+    identifies it as a supported document.
+
+    Example:
+
+        invoice.exe -> PDF
+
+    This is suspicious evidence.
+
+    It does NOT mean the file is malicious.
+    """
+
+    value = _safe_target(target)
+
+    if not value:
+        return False
+
+    path = Path(value)
+
+    try:
+        if not path.is_file():
+            return False
+    except (OSError, PermissionError):
+        return False
+    except Exception:
+        return False
+
+    extension = path.suffix.lower()
+
+    if extension not in MALWARE_EXTENSIONS:
+        return False
+
+    signature_target_type = _detect_file_signature(value)
+
+    return signature_target_type == "document"
+
+
+# ============================================================
+
+# ============================================================
+# TARGET TYPE DETECTION
+# ============================================================
+
+def detect_target_type(
+    target: str,
+) -> str | None:
+    """
+    Determine which investigation pipeline should handle
+    the supplied target.
+
+    Detection priority:
+
+        1. Explicit HTTP/HTTPS URL
+        2. Existing file + known magic signature
+        3. Domain-style URL
+        4. Malware-looking file extension
+        5. Document-looking file extension
+        6. Unknown
+
+    Actual file signatures take precedence over extensions.
+
+    Files are only read for static signature detection.
+    Files are NEVER executed.
+    """
+
+    value = _safe_target(target)
+
+    if not value:
+        return None
+
+    lowered = value.lower()
+
     # --------------------------------------------------------
-    # Explicit HTTP / HTTPS URL
+    # EXPLICIT HTTP / HTTPS URL
     # --------------------------------------------------------
 
-    if value.lower().startswith(
-        (
-            "http://",
-            "https://",
-        )
-    ):
+    if lowered.startswith(("http://", "https://")):
         return "url"
 
     # --------------------------------------------------------
-    # Document
+    # EXISTING FILE + MAGIC SIGNATURE
+    # --------------------------------------------------------
+
+    try:
+        path = Path(value)
+        is_file = path.is_file()
+    except (OSError, PermissionError):
+        is_file = False
+    except Exception:
+        is_file = False
+
+    if is_file:
+        signature_target_type = _detect_file_signature(value)
+
+        if signature_target_type is not None:
+            return signature_target_type
+
+    # --------------------------------------------------------
+    # DOMAIN / BARE URL
+    # --------------------------------------------------------
+
+    if _looks_like_url(value):
+        return "url"
+
+    # --------------------------------------------------------
+    # MALWARE EXTENSION
+    # --------------------------------------------------------
+
+    if _looks_like_malware_target(value):
+        return "malware"
+
+    # --------------------------------------------------------
+    # DOCUMENT EXTENSION
     # --------------------------------------------------------
 
     if _looks_like_document(value):
         return "document"
 
     # --------------------------------------------------------
-    # Malware / executable
-    #
-    # For .com files, only classify as malware if the
-    # actual file exists. Otherwise example.com should
-    # remain a URL/domain.
+    # UNKNOWN
     # --------------------------------------------------------
-
-    if _looks_like_malware_target(value):
-
-        if Path(value).suffix.lower() == ".com":
-
-            try:
-                if Path(value).is_file():
-                    return "malware"
-            except Exception:
-                pass
-
-        else:
-            return "malware"
-
-    # --------------------------------------------------------
-    # Domain-style URL
-    # --------------------------------------------------------
-
-    if _looks_like_url(value):
-        return "url"
 
     return None
+
 
 # ============================================================
 # URL NORMALIZATION
@@ -263,8 +558,12 @@ def _normalize_url(
     value = target.strip()
 
     if value.startswith(
-        ("http://", "https://")
+        (
+            "http://",
+            "https://",
+        )
     ):
+
         return value
 
     return f"https://{value}"
@@ -280,7 +579,9 @@ def _extract_hostname(
 
     try:
 
-        parsed = urlparse(url)
+        parsed = urlparse(
+            url
+        )
 
         hostname = parsed.hostname
 
@@ -288,6 +589,7 @@ def _extract_hostname(
             return hostname.lower()
 
     except Exception:
+
         pass
 
     return ""
@@ -300,6 +602,14 @@ def _extract_hostname(
 def _get_reputation_result(
     url: str,
 ) -> Any:
+    """
+    Safely obtain URL reputation intelligence.
+
+    Reputation is supplemental evidence.
+
+    A provider failure must NEVER crash the
+    investigation pipeline.
+    """
 
     try:
 
@@ -315,13 +625,11 @@ def _get_reputation_result(
             LocalReputationProvider()
         ]
 
-        # VirusTotal is optional.
-        # If no API key exists, the provider is
-        # simply not added.
+        # ----------------------------------------------------
+        # OPTIONAL VIRUSTOTAL
+        # ----------------------------------------------------
 
-        vt_api_key = os.getenv(
-            "VIRUSTOTAL_API_KEY"
-        )
+        vt_api_key = VIRUSTOTAL_API_KEY
 
         if vt_api_key:
 
@@ -338,15 +646,47 @@ def _get_reputation_result(
                 )
 
             except Exception:
+
+                # VirusTotal is optional.
+                # Local reputation continues working.
                 pass
+
+        # ----------------------------------------------------
+        # AGGREGATE REPUTATION
+        # ----------------------------------------------------
 
         aggregator = ReputationAggregator(
             providers
         )
 
-        return aggregator.check_url(
+        result = aggregator.check_url(
             url
         )
+
+        # ----------------------------------------------------
+        # VALIDATE RESULT
+        # ----------------------------------------------------
+
+        if result is None:
+
+            return {
+                "checked": False,
+                "malicious": False,
+                "suspicious": False,
+                "confidence": "LOW",
+                "sources": [],
+                "detections": [],
+                "errors": [
+                    "Reputation provider returned no result."
+                ],
+                "malicious_count": 0,
+                "suspicious_count": 0,
+                "harmless_count": 0,
+                "undetected_count": 0,
+                "timeout_count": 0,
+            }
+
+        return result
 
     except Exception as exc:
 
@@ -409,7 +749,9 @@ def _run_url_pipeline(
             "url",
         )
 
-    url = _normalize_url(target)
+    url = _normalize_url(
+        target
+    )
 
     # --------------------------------------------------------
     # URL ANALYSIS
@@ -417,12 +759,15 @@ def _run_url_pipeline(
 
     try:
 
-        url_result = analyze_url(url)
+        url_result = analyze_url(
+            url
+        )
 
         if not isinstance(
             url_result,
             dict,
         ):
+
             url_result = {}
 
     except Exception as exc:
@@ -433,10 +778,52 @@ def _run_url_pipeline(
         )
 
     # --------------------------------------------------------
+    # INVALID URL SHORT-CIRCUIT
+    # --------------------------------------------------------
+    #
+    # Do not perform DNS, RDAP, website, reputation, or
+    # impersonation network operations when the URL analyzer
+    # has already determined that the URL is structurally
+    # invalid.
+    #
+    # This reduces unnecessary network activity and prevents
+    # malformed input from consuming investigation time.
+    # --------------------------------------------------------
+
+    if url_result.get("valid") is not True:
+
+        indicators = url_result.get(
+            "indicators",
+            [],
+        )
+
+        if not isinstance(
+            indicators,
+            list,
+        ):
+            indicators = []
+
+        return {
+            "checked": False,
+            "target_type": "url",
+            "score": 0,
+            "level": "LOW",
+            "confidence": "LOW",
+            "indicators": indicators,
+            "explanations": [],
+            "errors": [
+                "Invalid URL.",
+            ],
+        }
+
+
+    # --------------------------------------------------------
     # HOSTNAME
     # --------------------------------------------------------
 
-    hostname = _extract_hostname(url)
+    hostname = _extract_hostname(
+        url
+    )
 
     if not hostname:
 
@@ -448,106 +835,222 @@ def _run_url_pipeline(
         ).strip().lower()
 
     # --------------------------------------------------------
-    # DNS
+    # PARALLEL NETWORK / INTELLIGENCE ANALYSIS
+    # --------------------------------------------------------
+    #
+    # These analyzers are independent after URL validation.
+    #
+    # Each wrapper preserves the previous failure-isolation
+    # behavior: one analyzer failing must never cancel or
+    # corrupt the others.
+    #
+    # The analyzers are synchronous and network-bound, so a
+    # small thread pool is appropriate here.
     # --------------------------------------------------------
 
-    try:
+    def run_dns() -> dict[str, Any]:
 
-        dns_result = (
-            get_dns_records(
-                hostname
+        try:
+
+            result = (
+                get_dns_records(
+                    hostname
+                )
+                if hostname
+                else {}
             )
-            if hostname
-            else {}
-        )
 
-        if not isinstance(
-            dns_result,
-            dict,
-        ):
-            dns_result = {}
+            if not isinstance(
+                result,
+                dict,
+            ):
+                return {}
 
-    except Exception:
+            return result
 
-        dns_result = {}
+        except Exception as exc:
 
-    # --------------------------------------------------------
-    # RDAP
-    # --------------------------------------------------------
+            return {
+                "checked": False,
+                "errors": [
+                    f"DNS analysis failed: {exc}"
+                ],
+            }
 
-    try:
 
-        rdap_result = (
-            get_rdap_data(
-                hostname
+    def run_rdap() -> dict[str, Any]:
+
+        try:
+
+            result = (
+                get_rdap_data(
+                    hostname
+                )
+                if hostname
+                else {}
             )
-            if hostname
-            else {}
+
+            if not isinstance(
+                result,
+                dict,
+            ):
+                return {}
+
+            return result
+
+        except Exception as exc:
+
+            return {
+                "checked": False,
+                "errors": [
+                    f"RDAP analysis failed: {exc}"
+                ],
+            }
+
+
+    def run_website() -> dict[str, Any]:
+
+        try:
+
+            result = analyze_website(
+                url
+            )
+
+            if not isinstance(
+                result,
+                dict,
+            ):
+                return {}
+
+            return result
+
+        except Exception as exc:
+
+            return {
+                "checked": False,
+                "errors": [
+                    f"Website analysis failed: {exc}"
+                ],
+            }
+
+
+    def run_reputation() -> dict[str, Any]:
+
+        try:
+
+            result = _get_reputation_result(
+                url
+            )
+
+            if result is None:
+
+                return {
+                    "checked": False,
+                    "malicious": False,
+                    "suspicious": False,
+                    "confidence": "LOW",
+                    "sources": [],
+                    "detections": [],
+                    "errors": [
+                        "Reputation provider returned no result."
+                    ],
+                    "malicious_count": 0,
+                    "suspicious_count": 0,
+                    "harmless_count": 0,
+                    "undetected_count": 0,
+                    "timeout_count": 0,
+                }
+
+            return result
+
+        except Exception as exc:
+
+            return {
+                "checked": False,
+                "malicious": False,
+                "suspicious": False,
+                "confidence": "LOW",
+                "sources": [],
+                "detections": [],
+                "errors": [
+                    f"Reputation pipeline failed: {exc}"
+                ],
+                "malicious_count": 0,
+                "suspicious_count": 0,
+                "harmless_count": 0,
+                "undetected_count": 0,
+                "timeout_count": 0,
+            }
+
+
+    def run_impersonation() -> dict[str, Any]:
+
+        try:
+
+            result = analyze_impersonation(
+                url
+            )
+
+            if not isinstance(
+                result,
+                dict,
+            ):
+                return {}
+
+            return result
+
+        except Exception as exc:
+
+            return {
+                "checked": False,
+                "indicators": [],
+                "errors": [
+                    f"Impersonation analysis failed: {exc}"
+                ],
+            }
+
+
+    # --------------------------------------------------------
+    # EXECUTE IN PARALLEL
+    # --------------------------------------------------------
+
+    with ThreadPoolExecutor(
+        max_workers=5,
+        thread_name_prefix="fraudlens-url",
+    ) as executor:
+
+        dns_future = executor.submit(
+            run_dns
         )
 
-        if not isinstance(
-            rdap_result,
-            dict,
-        ):
-            rdap_result = {}
-
-    except Exception:
-
-        rdap_result = {}
-
-    # --------------------------------------------------------
-    # WEBSITE
-    # --------------------------------------------------------
-
-    try:
-
-        website_result = (
-            analyze_website(url)
+        rdap_future = executor.submit(
+            run_rdap
         )
 
-        if not isinstance(
-            website_result,
-            dict,
-        ):
-            website_result = {}
+        website_future = executor.submit(
+            run_website
+        )
 
-    except Exception:
+        reputation_future = executor.submit(
+            run_reputation
+        )
 
-        website_result = {}
+        impersonation_future = executor.submit(
+            run_impersonation
+        )
 
-    # --------------------------------------------------------
-    # REPUTATION
-    # --------------------------------------------------------
+        dns_result = dns_future.result()
 
-    reputation_result = (
-        _get_reputation_result(url)
-    )
+        rdap_result = rdap_future.result()
 
-    # --------------------------------------------------------
-    # IMPERSONATION
-    # --------------------------------------------------------
+        website_result = website_future.result()
 
-    try:
+        reputation_result = reputation_future.result()
 
         impersonation_result = (
-            analyze_impersonation(url)
+            impersonation_future.result()
         )
 
-        if not isinstance(
-            impersonation_result,
-            dict,
-        ):
-            impersonation_result = {}
-
-    except Exception as exc:
-
-        impersonation_result = {
-            "checked": False,
-            "indicators": [],
-            "errors": [
-                f"Impersonation analysis failed: {exc}"
-            ],
-        }
 
     # --------------------------------------------------------
     # RISK ENGINE
@@ -606,8 +1109,16 @@ def _run_url_pipeline(
 
         return investigate(
             target_type="url",
-            analysis=risk_result,
-        )
+            analysis={
+                "risk": risk_result,
+                "url": url_result,
+                "dns": dns_result,
+                "rdap": rdap_result,
+                "website": website_result,
+                "reputation": reputation_result,
+                "impersonation": impersonation_result,
+        },
+    )
 
     except Exception as exc:
 
@@ -621,9 +1132,26 @@ def _run_url_pipeline(
 # DOCUMENT PIPELINE
 # ============================================================
 
+# ============================================================
+# DOCUMENT PIPELINE
+# ============================================================
+
 def _run_document_pipeline(
     target: str,
 ) -> dict[str, Any]:
+    """
+    Run the FraudLens document investigation pipeline.
+
+    The document engine must remain isolated behind a
+    defensive boundary.
+
+    Invalid analyzer results and unexpected exceptions
+    must never escape this function.
+    """
+
+    # --------------------------------------------------------
+    # LOAD DOCUMENT ENGINE
+    # --------------------------------------------------------
 
     try:
 
@@ -631,34 +1159,82 @@ def _run_document_pipeline(
             analyze_document_file,
         )
 
+    except Exception as exc:
+
+        return _error_result(
+            f"Unable to load document engine: {exc}",
+            "document",
+        )
+
+    # --------------------------------------------------------
+    # DOCUMENT ANALYSIS
+    # --------------------------------------------------------
+
+    try:
+
         document_result = (
             analyze_document_file(
                 target
             )
         )
 
-        if hasattr(
-            document_result,
-            "__dict__",
-        ):
+    except Exception as exc:
+
+        return _error_result(
+            f"Document engine failed: {exc}",
+            "document",
+        )
+
+    # --------------------------------------------------------
+    # NORMALIZE ENGINE RESULT
+    # --------------------------------------------------------
+
+    if hasattr(
+        document_result,
+        "__dict__",
+    ):
+
+        try:
 
             document_result = vars(
                 document_result
             )
 
-        if not isinstance(
-            document_result,
-            dict,
-        ):
+        except Exception as exc:
 
             return _error_result(
-                "Document engine returned an invalid result.",
+                f"Unable to normalize document result: {exc}",
                 "document",
             )
+
+    if not isinstance(
+        document_result,
+        dict,
+    ):
+
+        return _error_result(
+            "Document engine returned an invalid result.",
+            "document",
+        )
+
+    # --------------------------------------------------------
+    # UNIFIED INVESTIGATION
+    # --------------------------------------------------------
+
+    try:
 
         from app.investigation.unified import (
             investigate,
         )
+
+    except Exception as exc:
+
+        return _error_result(
+            f"Unable to load unified investigation: {exc}",
+            "document",
+        )
+
+    try:
 
         return investigate(
             target_type="document",
@@ -668,7 +1244,7 @@ def _run_document_pipeline(
     except Exception as exc:
 
         return _error_result(
-            f"Document investigation failed: {exc}",
+            f"Unified document investigation failed: {exc}",
             "document",
         )
 
@@ -684,7 +1260,9 @@ def _run_malware_pipeline(
     Run the FraudLens malware-intelligence pipeline.
 
     The malware engine performs static analysis and
-    reputation checks. Files are NEVER executed.
+    reputation checks.
+
+    Files are NEVER executed.
     """
 
     try:
@@ -702,8 +1280,10 @@ def _run_malware_pipeline(
 
     try:
 
-        malware_result = investigate_malware_file(
-            target
+        malware_result = (
+            investigate_malware_file(
+                target
+            )
         )
 
     except Exception as exc:
@@ -714,7 +1294,7 @@ def _run_malware_pipeline(
         )
 
     # --------------------------------------------------------
-    # Validate engine result
+    # VALIDATE ENGINE RESULT
     # --------------------------------------------------------
 
     if hasattr(
@@ -737,7 +1317,7 @@ def _run_malware_pipeline(
         )
 
     # --------------------------------------------------------
-    # Unified normalization
+    # UNIFIED NORMALIZATION
     # --------------------------------------------------------
 
     try:
@@ -766,72 +1346,113 @@ def _run_malware_pipeline(
 def investigate_target(
     target: Any,
 ) -> dict[str, Any]:
+    """
+    Safely investigate a supported FraudLens target.
 
-    value = _safe_target(target)
+    This is the top-level safety boundary.
 
-    # --------------------------------------------------------
-    # EMPTY
-    # --------------------------------------------------------
+    Unexpected exceptions must never escape.
 
-    if not value:
+    Supported target types:
+
+        - url
+        - document
+        - malware
+
+    Malware files are only statically analyzed.
+    Files are NEVER executed.
+    """
+
+    try:
+
+        # ----------------------------------------------------
+        # NORMALIZE TARGET
+        # ----------------------------------------------------
+
+        value = _safe_target(target)
+
+        if not value:
+            return _error_result(
+                "No investigation target was provided."
+            )
+
+        # ----------------------------------------------------
+        # TARGET TYPE
+        # ----------------------------------------------------
+
+        try:
+            target_type = detect_target_type(value)
+
+        except Exception as exc:
+            return _error_result(
+                f"Target detection failed: {exc}"
+            )
+
+        if target_type is None:
+            return _error_result(
+                (
+                    "Unable to determine whether "
+                    "the target is a supported URL, "
+                    "document, or malware file."
+                )
+            )
+
+        # ----------------------------------------------------
+        # EXTENSION / SIGNATURE MISMATCH
+        # ----------------------------------------------------
+
+        try:
+            if _has_malware_extension_signature_mismatch(value):
+                target_type = "malware"
+
+        except Exception as exc:
+            return _error_result(
+                (
+                    "File signature validation failed: "
+                    f"{exc}"
+                ),
+                target_type,
+            )
+
+        # ----------------------------------------------------
+        # SELECT PIPELINE
+        # ----------------------------------------------------
+
+        try:
+
+            if target_type == "url":
+                return _run_url_pipeline(value)
+
+            if target_type == "document":
+                return _run_document_pipeline(value)
+
+            if target_type == "malware":
+                return _run_malware_pipeline(value)
+
+        except Exception as exc:
+
+            return _error_result(
+                (
+                    "Unexpected investigation pipeline "
+                    f"failure: {exc}"
+                ),
+                None,
+            )
+
+        # ----------------------------------------------------
+        # UNSUPPORTED TYPE
+        # ----------------------------------------------------
 
         return _error_result(
-            "No investigation target was provided."
+            f"Unsupported investigation target type: {target_type}",
+            target_type,
         )
 
-    # --------------------------------------------------------
-    # TARGET TYPE
-    # --------------------------------------------------------
-
-    target_type = detect_target_type(
-        value
-    )
-
-    if target_type is None:
+    except Exception as exc:
 
         return _error_result(
             (
-                "Unable to determine whether "
-                "the target is a supported URL, "
-                "document, or malware file."
+                "Unexpected investigation pipeline "
+                f"failure: {exc}"
             )
         )
-
-    # --------------------------------------------------------
-    # URL
-    # --------------------------------------------------------
-
-    if target_type == "url":
-
-        return _run_url_pipeline(
-            value
-        )
-
-    # --------------------------------------------------------
-    # DOCUMENT
-    # --------------------------------------------------------
-
-    if target_type == "document":
-
-        return _run_document_pipeline(
-            value
-        )
-
-    # --------------------------------------------------------
-    # MALWARE
-    # --------------------------------------------------------
-
-    if target_type == "malware":
-
-        return _run_malware_pipeline(
-            value
-        )
-
-    # --------------------------------------------------------
-    # FALLBACK
-    # --------------------------------------------------------
-
-    return _error_result(
-        "Unsupported investigation target type.",
-        target_type,
-    )

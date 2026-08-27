@@ -1,5 +1,12 @@
 import httpx
 
+RDAP_TIMEOUT = httpx.Timeout(
+    connect=3.0,
+    read=5.0,
+    write=5.0,
+    pool=3.0,
+)
+
 
 RDAP_BOOTSTRAP_URL = "https://rdap.org/domain/"
 
@@ -26,9 +33,16 @@ def get_rdap_data(domain: str) -> dict:
     try:
         response = httpx.get(
             url,
-            timeout=10,
-            follow_redirects=True,
+            timeout=RDAP_TIMEOUT,
+            follow_redirects=False,
         )
+
+        if 300 <= response.status_code < 400:
+            result["error"] = (
+                "RDAP server returned a redirect. "
+                "Redirects are not followed for security reasons."
+            )
+            return result
 
         if response.status_code == 404:
             result["error"] = "No RDAP registration record found."

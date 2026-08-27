@@ -311,6 +311,98 @@ def test_unified_structure() -> None:
         True,
     )
 
+# ============================================================
+# HOSTILE OBJECT HARDENING
+# ============================================================
+
+class ExplodingString:
+    def __str__(self):
+        raise RuntimeError("forced __str__ failure")
+
+
+class ExplodingIterator:
+    def __iter__(self):
+        raise RuntimeError("forced iterator failure")
+
+
+class ExplodingMapping:
+    def get(self, *args, **kwargs):
+        raise RuntimeError("forced mapping failure")
+
+
+def test_exploding_string_target_type_does_not_crash() -> None:
+
+    result = investigate(
+        target_type=ExplodingString(),
+        analysis={},
+    )
+
+    assert isinstance(result, dict)
+    assert result["checked"] is False
+    assert result["errors"]
+
+
+def test_exploding_analysis_mapping_does_not_crash() -> None:
+
+    result = investigate(
+        target_type="url",
+        analysis=ExplodingMapping(),
+    )
+
+    assert isinstance(result, dict)
+    assert result["checked"] is False
+    assert result["target_type"] == "url"
+    assert result["errors"]
+
+
+def test_exploding_indicator_iterator_does_not_crash() -> None:
+
+    result = investigate(
+        target_type="url",
+        analysis={
+            "score": 20,
+            "indicators": ExplodingIterator(),
+            "explanations": ExplodingIterator(),
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["target_type"] == "url"
+    assert isinstance(result["indicators"], list)
+    assert isinstance(result["explanations"], list)
+
+
+def test_exploding_malware_nested_verdict_does_not_crash() -> None:
+
+    result = investigate(
+        target_type="malware",
+        analysis={
+            "checked": True,
+            "status": "UNKNOWN",
+            "verdict": ExplodingMapping(),
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["target_type"] == "malware"
+    assert result["status"] == "UNKNOWN"
+
+
+def test_exploding_malware_hash_mapping_does_not_crash() -> None:
+
+    result = investigate(
+        target_type="malware",
+        analysis={
+            "checked": True,
+            "status": "CLEAN",
+            "hashes": ExplodingMapping(),
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["target_type"] == "malware"
+    assert isinstance(result["hashes"], dict)
+
 
 # ============================================================
 # TEST RUNNER
@@ -336,8 +428,28 @@ def run_tests() -> None:
         test_missing_analysis,
         test_score_clamping,
         test_unified_structure,
-    ]
 
+        # Adversarial / hardening
+        test_analysis_list_does_not_crash,
+        test_analysis_string_does_not_crash,
+        test_analysis_integer_does_not_crash,
+        test_invalid_score_does_not_crash,
+        test_invalid_indicators_do_not_crash,
+        test_malformed_document_result_does_not_crash,
+        test_malware_invalid_entropy_does_not_crash,
+        test_malware_invalid_numeric_fields_do_not_crash,
+        test_malware_invalid_status_is_unknown,
+        test_malware_invalid_verdict_does_not_crash,
+        test_malware_malformed_collections_do_not_crash,
+        test_malware_hash_fields_are_safely_normalized,
+
+        # Hostile object hardening
+        test_exploding_string_target_type_does_not_crash,
+        test_exploding_analysis_mapping_does_not_crash,
+        test_exploding_indicator_iterator_does_not_crash,
+        test_exploding_malware_nested_verdict_does_not_crash,
+        test_exploding_malware_hash_mapping_does_not_crash,
+    ]
     for test in tests:
 
         try:
@@ -371,3 +483,260 @@ def run_tests() -> None:
 
 if __name__ == "__main__":
     run_tests()
+
+# ============================================================
+# ADVERSARIAL / HARDENING TESTS
+# ============================================================
+
+def test_analysis_list_does_not_crash() -> None:
+
+    result = investigate(
+        target_type="url",
+        analysis=[],
+    )
+
+    assert isinstance(result, dict)
+    assert result["checked"] is False
+    assert result["target_type"] == "url"
+    assert result["errors"]
+
+
+def test_analysis_string_does_not_crash() -> None:
+
+    result = investigate(
+        target_type="url",
+        analysis="malicious",
+    )
+
+    assert isinstance(result, dict)
+    assert result["checked"] is False
+    assert result["target_type"] == "url"
+    assert result["errors"]
+
+
+def test_analysis_integer_does_not_crash() -> None:
+
+    result = investigate(
+        target_type="url",
+        analysis=12345,
+    )
+
+    assert isinstance(result, dict)
+    assert result["checked"] is False
+    assert result["target_type"] == "url"
+    assert result["errors"]
+
+
+def test_invalid_score_does_not_crash() -> None:
+
+    result = investigate(
+        target_type="url",
+        analysis={
+            "score": "not-a-number",
+            "level": "HIGH",
+            "confidence": "HIGH",
+            "indicators": [],
+            "explanations": [],
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["checked"] is True
+    assert result["score"] == 0
+    assert result["level"] == "HIGH"
+
+
+def test_invalid_indicators_do_not_crash() -> None:
+
+    result = investigate(
+        target_type="url",
+        analysis={
+            "score": 20,
+            "indicators": 12345,
+            "explanations": object(),
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["checked"] is True
+    assert isinstance(result["indicators"], list)
+    assert isinstance(result["explanations"], list)
+
+
+def test_malformed_document_result_does_not_crash() -> None:
+
+    result = investigate(
+        target_type="document",
+        analysis={
+            "checked": True,
+            "valid": True,
+            "score": "garbage",
+            "level": "INVALID",
+            "confidence": "INVALID",
+            "indicators": None,
+            "explanations": 123,
+            "errors": object(),
+            "file_name": 12345,
+            "file_type": None,
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["target_type"] == "document"
+    assert result["score"] == 0
+    assert result["level"] == "LOW"
+    assert result["confidence"] == "LOW"
+    assert isinstance(result["indicators"], list)
+    assert isinstance(result["explanations"], list)
+    assert isinstance(result["errors"], list)
+
+
+def test_malware_invalid_entropy_does_not_crash() -> None:
+
+    result = investigate(
+        target_type="malware",
+        analysis={
+            "checked": True,
+            "status": "SUSPICIOUS",
+            "entropy": "not-a-float",
+            "score": 25,
+            "confidence": "MEDIUM",
+            "indicators": [],
+            "static_indicators": [],
+            "suspicious_strings": [],
+            "urls": [],
+            "domains": [],
+            "ipv4_addresses": [],
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["target_type"] == "malware"
+    assert result["entropy"] == 0.0
+
+
+def test_malware_invalid_numeric_fields_do_not_crash() -> None:
+
+    result = investigate(
+        target_type="malware",
+        analysis={
+            "checked": True,
+            "status": "SUSPICIOUS",
+            "score": "bad",
+            "size": "bad",
+            "malicious_count": "bad",
+            "suspicious_count": None,
+            "harmless_count": object(),
+            "undetected_count": "bad",
+            "timeout_count": "bad",
+            "static_score": "bad",
+            "entropy": "bad",
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["target_type"] == "malware"
+    assert result["score"] == 0
+    assert result["size"] == 0
+    assert result["malicious_count"] == 0
+    assert result["suspicious_count"] == 0
+    assert result["harmless_count"] == 0
+    assert result["undetected_count"] == 0
+    assert result["timeout_count"] == 0
+    assert result["static_score"] == 0
+    assert result["entropy"] == 0.0
+
+
+def test_malware_invalid_status_is_unknown() -> None:
+
+    result = investigate(
+        target_type="malware",
+        analysis={
+            "checked": True,
+            "status": "TOTALLY_INVALID",
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["target_type"] == "malware"
+    assert result["status"] == "UNKNOWN"
+
+
+def test_malware_invalid_verdict_does_not_crash() -> None:
+
+    result = investigate(
+        target_type="malware",
+        analysis={
+            "checked": True,
+            "status": "UNKNOWN",
+            "verdict": "not-a-dictionary",
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["target_type"] == "malware"
+    assert result["status"] == "UNKNOWN"
+
+
+def test_malware_malformed_collections_do_not_crash() -> None:
+
+    result = investigate(
+        target_type="malware",
+        analysis={
+            "checked": True,
+            "status": "SUSPICIOUS",
+            "indicators": 123,
+            "static_indicators": object(),
+            "suspicious_strings": None,
+            "urls": 456,
+            "domains": {},
+            "ipv4_addresses": "not-a-list",
+            "errors": 789,
+            "detections": object(),
+            "sources": None,
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["target_type"] == "malware"
+
+    assert isinstance(result["indicators"], list)
+    assert isinstance(result["static_indicators"], list)
+    assert isinstance(result["suspicious_strings"], list)
+    assert isinstance(result["urls"], list)
+    assert isinstance(result["domains"], list)
+    assert isinstance(result["ipv4_addresses"], list)
+    assert isinstance(result["errors"], list)
+    assert isinstance(result["detections"], list)
+    assert isinstance(result["sources"], list)
+
+
+def test_malware_hash_fields_are_safely_normalized() -> None:
+
+    result = investigate(
+        target_type="malware",
+        analysis={
+            "checked": True,
+            "status": "CLEAN",
+            "md5": 12345,
+            "sha1": None,
+            "sha256": object(),
+            "hashes": {
+                "md5": 67890,
+                "sha1": None,
+                "sha256": object(),
+            },
+        },
+    )
+
+    assert isinstance(result, dict)
+    assert result["target_type"] == "malware"
+
+    assert isinstance(result["md5"], str)
+    assert isinstance(result["sha1"], str)
+    assert isinstance(result["sha256"], str)
+
+    assert isinstance(result["hashes"], dict)
+    assert isinstance(result["hashes"]["md5"], str)
+    assert isinstance(result["hashes"]["sha1"], str)
+    assert isinstance(result["hashes"]["sha256"], str)

@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 from typing import Any
-
+import zipfile
 
 # ============================================================
 # SUPPORTED EXTENSIONS
@@ -17,6 +17,12 @@ SUPPORTED_EXTENSIONS = {
     ".jpeg",
 }
 
+# ============================================================
+# RESOURCE LIMITS
+# ============================================================
+
+MAX_DOCUMENT_SIZE = 25 * 1024 * 1024
+MAX_DOCUMENT_PIXELS = 25_000_000
 
 # ============================================================
 # BASE RESULT
@@ -435,6 +441,87 @@ def _analyze_pdf(
 
 
 # ============================================================
+# DOCX CONTAINER VALIDATION
+# ============================================================
+
+def _validate_docx_container(
+    path: Path,
+) -> str | None:
+    """
+    Validate the DOCX ZIP container before passing it
+    to python-docx.
+
+    Returns:
+        None when the container is valid.
+        An error message otherwise.
+
+    This does not extract the archive.
+    """
+
+    try:
+
+        with zipfile.ZipFile(
+            path,
+            "r",
+        ) as archive:
+
+            bad_file = archive.testzip()
+
+            if bad_file is not None:
+
+                return (
+                    "DOCX archive contains corrupted "
+                    f"file: {bad_file}"
+                )
+
+            required_files = {
+                "[Content_Types].xml",
+                "word/document.xml",
+            }
+
+            names = set(
+                archive.namelist()
+            )
+
+            missing = (
+                required_files - names
+            )
+
+            if missing:
+
+                return (
+                    "Invalid DOCX container. "
+                    "Missing required file(s): "
+                    + ", ".join(
+                        sorted(missing)
+                    )
+                )
+
+    except zipfile.BadZipFile:
+
+        return (
+            "Invalid DOCX container: "
+            "file is not a valid ZIP archive."
+        )
+
+    except OSError as exc:
+
+        return (
+            "Unable to inspect DOCX container: "
+            f"{exc}"
+        )
+
+    except Exception as exc:
+
+        return (
+            "DOCX container validation failed: "
+            f"{exc}"
+        )
+
+    return None
+
+
+# ============================================================
 # DOCX ANALYZER
 # ============================================================
 
@@ -448,6 +535,26 @@ def _analyze_docx(
     )
 
     try:
+
+        # ----------------------------------------------------
+        # SAFE CONTAINER VALIDATION
+        # ----------------------------------------------------
+
+        container_error = _validate_docx_container(
+            path
+        )
+
+        if container_error:
+
+            result["errors"].append(
+                container_error
+            )
+
+            return
+
+        # ----------------------------------------------------
+        # LOAD DOCUMENT
+        # ----------------------------------------------------
 
         from docx import Document
 
@@ -485,6 +592,10 @@ def _analyze_docx(
                             cell.text
                         )
 
+        # ----------------------------------------------------
+        # TEXT
+        # ----------------------------------------------------
+
         text = "\n".join(
             text_parts
         )
@@ -499,24 +610,37 @@ def _analyze_docx(
         # METADATA
         # ----------------------------------------------------
 
-        properties = document.core_properties
+        try:
 
-        metadata = {
-            "author": properties.author,
-            "title": properties.title,
-            "subject": properties.subject,
-            "keywords": properties.keywords,
-            "comments": properties.comments,
-            "last_modified_by": (
-                properties.last_modified_by
-            ),
-        }
+            properties = (
+                document.core_properties
+            )
 
-        result["metadata"] = {
-            key: value
-            for key, value in metadata.items()
-            if value
-        }
+            metadata = {
+                "title": properties.title,
+                "author": properties.author,
+                "subject": properties.subject,
+                "keywords": properties.keywords,
+                "created": (
+                    str(properties.created)
+                    if properties.created
+                    else None
+                ),
+                "modified": (
+                    str(properties.modified)
+                    if properties.modified
+                    else None
+                ),
+            }
+
+            result["metadata"] = {
+                key: value
+                for key, value in metadata.items()
+                if value
+            }
+
+        except Exception:
+            pass
 
         result["valid"] = True
 
@@ -550,6 +674,10 @@ def _analyze_image(
 
         from PIL import Image
 
+        # ----------------------------------------------------
+        # VALIDATE IMAGE
+        # ----------------------------------------------------
+
         image = Image.open(
             str(path)
         )
@@ -557,6 +685,10 @@ def _analyze_image(
         image.verify()
 
         image.close()
+
+        # ----------------------------------------------------
+        # REOPEN IMAGE FOR METADATA
+        # ----------------------------------------------------
 
         image = Image.open(
             str(path)
@@ -593,6 +725,11 @@ def _analyze_image(
             f"Invalid image: {exc}"
         )
 
+        result["valid"] = False
+
+        _detect_fraud_indicators(
+            result
+        )
 
 # ============================================================
 # MAIN DOCUMENT ANALYZER
@@ -664,6 +801,24 @@ def analyze_document(
         )
 
         return result
+
+
+    # ========================================================
+    # SIZE LIMIT
+    # ========================================================
+
+    if file_size > MAX_DOCUMENT_SIZE:
+
+        result["checked"] = False
+        result["valid"] = False
+
+        result["errors"].append(
+            "Document exceeds the analysis size limit of "
+            f"{MAX_DOCUMENT_SIZE // (1024 * 1024)} MB."
+        )
+
+        return result
+
 
     # ========================================================
     # EMPTY FILE

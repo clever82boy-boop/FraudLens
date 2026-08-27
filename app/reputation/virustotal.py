@@ -1,41 +1,21 @@
 from __future__ import annotations
 
 import base64
-import os
 from typing import Any
 
 import httpx
-from dotenv import load_dotenv
+
+
+from app.config import (
+    VIRUSTOTAL_API_KEY,
+    VIRUSTOTAL_API_URL,
+    REQUEST_TIMEOUT,
+)
 
 from app.reputation.base import (
     ReputationProvider,
     ReputationResult,
 )
-
-
-# =========================================
-# ENVIRONMENT
-# =========================================
-
-load_dotenv()
-
-
-VIRUSTOTAL_API_KEY = os.getenv(
-    "VIRUSTOTAL_API_KEY",
-    "",
-).strip()
-
-
-# =========================================
-# CONFIGURATION
-# =========================================
-
-VIRUSTOTAL_API_URL = (
-    "https://www.virustotal.com/api/v3"
-)
-
-REQUEST_TIMEOUT = 20.0
-
 
 # =========================================
 # VIRUSTOTAL PROVIDER
@@ -132,7 +112,7 @@ class VirusTotalProvider(ReputationProvider):
 
             with httpx.Client(
                 timeout=REQUEST_TIMEOUT,
-                follow_redirects=True,
+                follow_redirects=False,
             ) as client:
 
                 response = client.get(

@@ -15,9 +15,18 @@ the normal FraudLens investigation pipeline.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from urllib.parse import urlparse
 
 import cv2
+
+
+# =========================================
+# RESOURCE LIMITS
+# =========================================
+
+MAX_QR_IMAGE_SIZE = 10 * 1024 * 1024
+MAX_QR_IMAGE_PIXELS = 25_000_000
 
 
 # =========================================
@@ -34,7 +43,9 @@ URL_PATTERN = re.compile(
 # HELPERS
 # =========================================
 
-def _clean_payload(payload: str) -> str:
+def _clean_payload(
+    payload: str,
+) -> str:
     """
     Clean whitespace and common QR payload noise.
     """
@@ -45,7 +56,9 @@ def _clean_payload(payload: str) -> str:
     return payload.strip()
 
 
-def _looks_like_url(value: str) -> bool:
+def _looks_like_url(
+    value: str,
+) -> bool:
     """
     Determine whether a decoded QR payload looks
     like a URL.
@@ -62,6 +75,7 @@ def _looks_like_url(value: str) -> bool:
     # Handle bare domains such as:
     # example.com
     if " " not in value and "." in value:
+
         try:
             parsed = urlparse(
                 f"https://{value}"
@@ -78,7 +92,9 @@ def _looks_like_url(value: str) -> bool:
     return False
 
 
-def _normalize_url(value: str) -> str:
+def _normalize_url(
+    value: str,
+) -> str:
     """
     Convert a bare domain into an HTTPS URL.
 
@@ -108,7 +124,9 @@ def _normalize_url(value: str) -> str:
 # QR DECODER
 # =========================================
 
-def decode_qr(image_path: str) -> dict:
+def decode_qr(
+    image_path: str,
+) -> dict:
     """
     Decode QR codes from an image.
 
@@ -134,7 +152,8 @@ def decode_qr(image_path: str) -> dict:
             "https://example.com"
         ],
         "non_url_payloads": [],
-        "indicators": []
+        "indicators": [],
+        "error": None,
     }
     """
 
@@ -150,13 +169,73 @@ def decode_qr(image_path: str) -> dict:
     }
 
     # =========================================
-    # LOAD IMAGE
+    # LOAD IMAGE METADATA
+    # =========================================
+
+    path = Path(image_path)
+
+    try:
+
+        if not path.exists():
+
+            result["error"] = (
+                "Image file does not exist."
+            )
+
+            return result
+
+        if not path.is_file():
+
+            result["error"] = (
+                "Image path is not a regular file."
+            )
+
+            return result
+
+        file_size = path.stat().st_size
+
+        if file_size == 0:
+
+            result["error"] = (
+                "Image file is empty."
+            )
+
+            return result
+
+        # -------------------------------------
+        # FILE SIZE LIMIT
+        # -------------------------------------
+
+        if file_size > MAX_QR_IMAGE_SIZE:
+
+            result["error"] = (
+                "Image exceeds the QR analysis "
+                "size limit of "
+                f"{MAX_QR_IMAGE_SIZE // (1024 * 1024)} MB."
+            )
+
+            return result
+
+    except OSError as error:
+
+        result["error"] = (
+            f"Unable to read image metadata: {error}"
+        )
+
+        return result
+
+    # =========================================
+    # READ IMAGE
     # =========================================
 
     try:
-        image = cv2.imread(image_path)
+
+        image = cv2.imread(
+            str(path)
+        )
 
     except Exception as error:
+
         result["error"] = (
             f"Failed to read image: {error}"
         )
@@ -164,8 +243,41 @@ def decode_qr(image_path: str) -> dict:
         return result
 
     if image is None:
+
         result["error"] = (
             "Could not read the supplied image."
+        )
+
+        return result
+
+    # =========================================
+    # IMAGE DIMENSION LIMIT
+    # =========================================
+
+    try:
+
+        height, width = image.shape[:2]
+
+        pixel_count = (
+            int(width)
+            * int(height)
+        )
+
+    except Exception as error:
+
+        result["error"] = (
+            "Unable to determine image dimensions: "
+            f"{error}"
+        )
+
+        return result
+
+    if pixel_count > MAX_QR_IMAGE_PIXELS:
+
+        result["error"] = (
+            "Image exceeds the QR analysis "
+            "pixel limit of "
+            f"{MAX_QR_IMAGE_PIXELS:,} pixels."
         )
 
         return result
@@ -175,11 +287,13 @@ def decode_qr(image_path: str) -> dict:
     # =========================================
 
     try:
+
         detector = cv2.QRCodeDetector()
 
     except Exception as error:
+
         result["error"] = (
-            f"QR detector initialization failed: "
+            "QR detector initialization failed: "
             f"{error}"
         )
 
@@ -223,33 +337,39 @@ def decode_qr(image_path: str) -> dict:
                         )
 
     except Exception:
-        # Some OpenCV versions have inconsistent
-        # support for detectAndDecodeMulti.
+
+        # Multi-QR detection failure should not
+        # prevent the single-QR fallback.
         pass
 
     # =========================================
-    # FALLBACK: SINGLE QR
+    # SINGLE QR FALLBACK
     # =========================================
 
     if not payloads:
 
         try:
 
-            data, points, _ = (
+            decoded, points, _ = (
                 detector.detectAndDecode(
                     image
                 )
             )
 
-            data = _clean_payload(data)
+            decoded = _clean_payload(
+                decoded
+            )
 
-            if data:
-                payloads.append(data)
+            if decoded:
+                payloads.append(
+                    decoded
+                )
 
         except Exception as error:
 
             result["error"] = (
-                f"QR decoding failed: {error}"
+                "QR decoding failed: "
+                f"{error}"
             )
 
             return result
@@ -258,22 +378,11 @@ def decode_qr(image_path: str) -> dict:
     # REMOVE DUPLICATES
     # =========================================
 
-    unique_payloads = []
-
-    seen = set()
-
-    for payload in payloads:
-
-        if payload in seen:
-            continue
-
-        seen.add(payload)
-
-        unique_payloads.append(
-            payload
+    payloads = list(
+        dict.fromkeys(
+            payloads
         )
-
-    payloads = unique_payloads
+    )
 
     # =========================================
     # NO QR FOUND
@@ -285,25 +394,25 @@ def decode_qr(image_path: str) -> dict:
         result["found"] = False
         result["count"] = 0
 
-        result["indicators"].append(
-            "No readable QR code detected."
-        )
-
         return result
 
     # =========================================
     # CLASSIFY PAYLOADS
     # =========================================
 
-    urls = []
-    non_url_payloads = []
+    urls: list[str] = []
+    non_url_payloads: list[str] = []
 
     for payload in payloads:
 
-        if _looks_like_url(payload):
+        if _looks_like_url(
+            payload
+        ):
 
             urls.append(
-                _normalize_url(payload)
+                _normalize_url(
+                    payload
+                )
             )
 
         else:
@@ -313,7 +422,47 @@ def decode_qr(image_path: str) -> dict:
             )
 
     # =========================================
-    # RESULT
+    # UNIQUE RESULTS
+    # =========================================
+
+    urls = list(
+        dict.fromkeys(
+            urls
+        )
+    )
+
+    non_url_payloads = list(
+        dict.fromkeys(
+            non_url_payloads
+        )
+    )
+
+    # =========================================
+    # INDICATORS
+    # =========================================
+
+    indicators: list[str] = []
+
+    if urls:
+
+        indicators.append(
+            "QR code contains URL payload."
+        )
+
+    if len(urls) > 1:
+
+        indicators.append(
+            "Image contains multiple QR URL payloads."
+        )
+
+    if non_url_payloads:
+
+        indicators.append(
+            "QR code contains non-URL payload."
+        )
+
+    # =========================================
+    # FINAL RESULT
     # =========================================
 
     result["success"] = True
@@ -324,57 +473,6 @@ def decode_qr(image_path: str) -> dict:
     result["non_url_payloads"] = (
         non_url_payloads
     )
-
-    # =========================================
-    # QR INDICATORS
-    # =========================================
-
-    if urls:
-
-        result["indicators"].append(
-            f"QR code contains {len(urls)} URL"
-            f"{'s' if len(urls) != 1 else ''}."
-        )
-
-    if non_url_payloads:
-
-        result["indicators"].append(
-            "QR code contains a non-URL payload."
-        )
-
-    if len(payloads) > 1:
-
-        result["indicators"].append(
-            f"Multiple QR payloads detected: "
-            f"{len(payloads)}."
-        )
+    result["indicators"] = indicators
 
     return result
-
-
-# =========================================
-# SINGLE URL HELPER
-# =========================================
-
-def decode_qr_url(
-    image_path: str,
-) -> str | None:
-    """
-    Convenience helper.
-
-    Returns the first URL found inside a QR code.
-
-    Returns None if no URL is found.
-    """
-
-    result = decode_qr(image_path)
-
-    urls = result.get(
-        "urls",
-        [],
-    )
-
-    if not urls:
-        return None
-
-    return urls[0]

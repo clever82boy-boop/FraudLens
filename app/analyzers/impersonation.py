@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from urllib.parse import urlparse
 
 import tldextract
@@ -38,6 +40,7 @@ BRANDS = {
             "verification",
             "account",
             "support",
+            "update",
             "signin",
             "sign-in",
         },
@@ -58,6 +61,7 @@ BRANDS = {
             "verification",
             "account",
             "support",
+            "update",
             "signin",
             "sign-in",
         },
@@ -76,6 +80,7 @@ BRANDS = {
             "verification",
             "account",
             "support",
+            "update",
             "signin",
             "sign-in",
         },
@@ -93,6 +98,7 @@ BRANDS = {
             "verification",
             "account",
             "support",
+            "update",
             "signin",
             "sign-in",
         },
@@ -110,6 +116,7 @@ BRANDS = {
             "verification",
             "account",
             "support",
+            "update",
             "signin",
             "sign-in",
         },
@@ -199,6 +206,7 @@ def _looks_like_brand(
     Example:
 
         paypa1 -> paypal
+        g00gle -> google
     """
 
     if not value:
@@ -209,7 +217,7 @@ def _looks_like_brand(
         .translate(LOOKALIKE_MAP)
     )
 
-    return normalized == brand
+    return normalized == brand.lower()
 
 
 def _brand_in_hostname(
@@ -217,8 +225,8 @@ def _brand_in_hostname(
     brand: str,
 ) -> bool:
     """
-    Check whether a brand appears as a hostname
-    component.
+    Check whether a brand appears as a
+    hostname component.
     """
 
     if not hostname:
@@ -239,38 +247,64 @@ def _suspicious_brand_terms(
     terms: set[str],
 ) -> list[str]:
     """
-    Detect domains such as:
+    Detect suspicious combinations of a known brand
+    and security/action terms anywhere in the hostname.
 
-        paypal-login.com
-        secure-paypal.com
-        paypal-security.com
+    Examples:
+
+        paypal-login.example.com
+        secure-paypal.example.com
+        paypal-security.example.com
+        google-verify.example.net
+
+    This function only inspects hostname labels.
+
+    It does NOT inspect the URL path.
     """
 
     if not hostname:
         return []
 
-    registered = _registered_domain(
-        hostname
-    )
+    hostname_lower = hostname.lower()
 
-    if not registered:
+    labels = [
+        label
+        for label in hostname_lower.split(".")
+        if label
+    ]
+
+    if not labels:
         return []
 
-    domain_part = registered.split(
-        ".",
-        1,
-    )[0].lower()
+    brand_lower = brand.lower()
 
-    if brand not in domain_part:
+    # The hostname must contain the brand.
+    if not any(
+        brand_lower in label
+        for label in labels
+    ):
         return []
 
-    found = []
+    found: list[str] = []
 
     for term in terms:
-        if term in domain_part and term != brand:
-            found.append(term)
 
-    return sorted(found)
+        term_lower = term.lower()
+
+        # Do not treat the brand itself as a
+        # suspicious term.
+        if term_lower == brand_lower:
+            continue
+
+        for label in labels:
+
+            if term_lower in label:
+                found.append(term_lower)
+                break
+
+    return sorted(
+        set(found)
+    )
 
 
 # =========================================
@@ -283,18 +317,16 @@ def analyze_impersonation(
     """
     Analyze a URL for known-brand impersonation.
 
-    Important:
-
-    This analyzer distinguishes between:
+    Detects:
 
     1. Official brand domains
     2. Lookalike domains
     3. Brand names inside foreign subdomains
-    4. Brand + suspicious wording
+    4. Brand + suspicious security/action wording
     5. Brand deception inside URL user-info
     6. Ordinary brand mentions in URL paths
 
-    A brand appearing only in a path is NOT
+    A brand appearing only in a URL path is NOT
     automatically considered impersonation.
     """
 
@@ -314,6 +346,7 @@ def analyze_impersonation(
 
     try:
         parsed = urlparse(url)
+
     except Exception:
         result["checked"] = False
         result["indicators"].append(
@@ -341,6 +374,7 @@ def analyze_impersonation(
     )
 
     result["domain"] = hostname
+
     result["registered_domain"] = (
         registered_domain
     )
@@ -357,13 +391,8 @@ def analyze_impersonation(
             username.lower()
         )
 
-        for brand, config in BRANDS.items():
+        for brand in BRANDS:
 
-            official_domains = config[
-                "official_domains"
-            ]
-
-            # Direct brand in username.
             if brand in username_lower:
 
                 result["suspicious"] = True
@@ -385,28 +414,7 @@ def analyze_impersonation(
                     f"{registered_domain}"
                 )
 
-                # We have enough information to
-                # identify the deception.
                 break
-
-    # =========================================
-    # OFFICIAL DOMAIN CHECK
-    # =========================================
-
-    for brand, config in BRANDS.items():
-
-        official_domains = config[
-            "official_domains"
-        ]
-
-        if registered_domain in official_domains:
-
-            # Official domain.
-
-            # Do not flag the legitimate domain
-            # even if the URL path contains words
-            # like /login or /secure.
-            continue
 
     # =========================================
     # BRAND ANALYSIS
@@ -430,36 +438,36 @@ def analyze_impersonation(
             continue
 
         # -----------------------------------------
-        # Lookalike registered domain
+        # Lookalike brand in hostname
         # -----------------------------------------
 
-        registered_label = (
-            registered_domain.split(
-                ".",
-                1,
-            )[0]
-            .lower()
-        )
+        hostname_components = [
+            part.lower()
+            for part in hostname.split(".")
+            if part
+        ]
 
-        if _looks_like_brand(
-            registered_label,
-            brand,
-        ):
+        for component in hostname_components:
 
-            result["suspicious"] = True
-            result["brand"] = brand
+            if _looks_like_brand(
+                component,
+                brand,
+            ):
 
-            result["score"] = max(
-                result["score"],
-                40,
-            )
+                result["suspicious"] = True
+                result["brand"] = brand
 
-            result["indicators"].append(
-                f"Domain uses lookalike "
-                f"characters for brand: {brand}"
-            )
+                result["score"] = max(
+                    result["score"],
+                    40,
+                )
 
-            continue
+                result["indicators"].append(
+                    f"Domain uses lookalike "
+                    f"characters for brand: {brand}"
+                )
+
+                break
 
         # -----------------------------------------
         # Brand appears in foreign subdomain
@@ -560,6 +568,7 @@ def analyze_impersonation(
     # =========================================
 
     if not result["suspicious"]:
+
         result["brand"] = None
         result["score"] = 0
 

@@ -152,3 +152,25 @@ def test_result_schema(tmp_path: Path):
     assert required_fields.issubset(
         result.keys()
     )
+
+
+def test_oversized_document_rejected(tmp_path: Path):
+    path = tmp_path / "large.pdf"
+
+    from app.analyzers.document import MAX_DOCUMENT_SIZE
+
+    with path.open("wb") as file:
+        file.truncate(MAX_DOCUMENT_SIZE + 1)
+
+    result = analyze_document(path)
+
+    assert result["checked"] is False
+    assert result["valid"] is False
+    assert result["file_size"] == MAX_DOCUMENT_SIZE + 1
+    assert result["size_bytes"] == MAX_DOCUMENT_SIZE + 1
+    assert result["errors"]
+
+    assert any(
+        "size limit" in error.lower()
+        for error in result["errors"]
+    )

@@ -12,52 +12,15 @@ Payment processing is handled separately.
 
 from __future__ import annotations
 
-import os
 from datetime import date, datetime, timedelta, timezone
 
-from dotenv import load_dotenv
+from app.config import ADMIN_USER_ID
 
 from app.premium.plans import (
     FREE_PLAN,
     PREMIUM_PLAN,
     Plan,
 )
-
-
-# =========================================
-# LOAD ENVIRONMENT
-# =========================================
-
-load_dotenv()
-
-
-# =========================================
-# ADMIN CONFIGURATION
-# =========================================
-
-_ADMIN_USER_ID_RAW = os.getenv(
-    "ADMIN_USER_ID",
-    "",
-).strip()
-
-
-def _get_admin_user_id() -> int | None:
-    """
-    Safely convert ADMIN_USER_ID from .env
-    into an integer Telegram user ID.
-    """
-
-    if not _ADMIN_USER_ID_RAW:
-        return None
-
-    try:
-        return int(_ADMIN_USER_ID_RAW)
-
-    except ValueError:
-        return None
-
-
-ADMIN_USER_ID = _get_admin_user_id()
 
 
 # =========================================
@@ -99,15 +62,12 @@ def is_premium(user_id: int) -> bool:
     Admin accounts always have permanent Premium.
     """
 
-    # Admin is permanently Premium.
     if is_admin(user_id):
         return True
 
-    # User is not in the Premium set.
     if user_id not in _premium_users:
         return False
 
-    # No expiry means manually activated Premium.
     expiry = _premium_expiry.get(user_id)
 
     if expiry is None:
@@ -115,11 +75,9 @@ def is_premium(user_id: int) -> bool:
 
     now = datetime.now(timezone.utc)
 
-    # Still active.
     if now < expiry:
         return True
 
-    # Expired.
     _premium_users.discard(user_id)
 
     _premium_expiry.pop(
@@ -141,22 +99,15 @@ def set_premium(
     """
     Enable or disable Premium access.
 
-    This function is mainly useful for
-    development/testing.
-
-    Admin access cannot be disabled.
+    Manually enabled Premium has no expiry.
     """
-
-    # Admin always has Premium.
-    if is_admin(user_id):
-        return
 
     if enabled:
 
-        _premium_users.add(user_id)
+        _premium_users.add(
+            user_id
+        )
 
-        # Manual development activation has
-        # no expiry.
         _premium_expiry.pop(
             user_id,
             None,
@@ -164,72 +115,14 @@ def set_premium(
 
     else:
 
-        _premium_users.discard(user_id)
+        _premium_users.discard(
+            user_id
+        )
 
         _premium_expiry.pop(
             user_id,
             None,
         )
-
-
-# =========================================
-# ACTIVATE PREMIUM
-# =========================================
-
-def activate_premium(
-    user_id: int,
-    days: int = 30,
-) -> datetime | None:
-    """
-    Activate Premium for a fixed number of days.
-
-    If the user already has active Premium,
-    the new period is added to the existing
-    expiry date.
-
-    Returns:
-        datetime for normal users.
-        None for admin users.
-    """
-
-    # Admin has permanent Premium.
-    if is_admin(user_id):
-        return None
-
-    if days <= 0:
-        raise ValueError(
-            "Premium duration must be greater than zero."
-        )
-
-    now = datetime.now(timezone.utc)
-
-    existing_expiry = _premium_expiry.get(
-        user_id
-    )
-
-    # Extend an existing active subscription.
-    if (
-        existing_expiry is not None
-        and existing_expiry > now
-    ):
-
-        expiry = (
-            existing_expiry
-            + timedelta(days=days)
-        )
-
-    else:
-
-        expiry = (
-            now
-            + timedelta(days=days)
-        )
-
-    _premium_users.add(user_id)
-
-    _premium_expiry[user_id] = expiry
-
-    return expiry
 
 
 # =========================================
@@ -240,10 +133,10 @@ def get_premium_expiry(
     user_id: int,
 ) -> datetime | None:
     """
-    Return the Premium expiry datetime.
+    Return the user's Premium expiry time.
 
-    Admin users return None because their
-    Premium never expires.
+    Admin users return None because their access
+    is permanent.
     """
 
     if is_admin(user_id):
@@ -252,113 +145,100 @@ def get_premium_expiry(
     if not is_premium(user_id):
         return None
 
-    return _premium_expiry.get(user_id)
+    return _premium_expiry.get(
+        user_id
+    )
 
 
 # =========================================
-# PLAN
+# ACTIVATE PREMIUM
 # =========================================
 
-def get_user_plan(
+def activate_premium(
     user_id: int,
-) -> Plan:
+    days: int,
+) -> datetime | None:
     """
-    Return the user's current plan.
+    Activate Premium for a specified number of days.
+
+    Admin users remain permanently Premium.
+
+    Existing active Premium is extended rather
+    than replaced.
     """
 
     if is_admin(user_id):
-        return PREMIUM_PLAN
+        return None
 
-    if is_premium(user_id):
-        return PREMIUM_PLAN
+    if days <= 0:
+        raise ValueError(
+            "Premium duration must be greater than zero."
+        )
 
-    return FREE_PLAN
+    now = datetime.now(
+        timezone.utc
+    )
+
+    current_expiry = _premium_expiry.get(
+        user_id
+    )
+
+    if (
+        user_id in _premium_users
+        and current_expiry is not None
+        and current_expiry > now
+    ):
+
+        expiry = (
+            current_expiry
+            + timedelta(days=days)
+        )
+
+    else:
+
+        expiry = (
+            now
+            + timedelta(days=days)
+        )
+
+    _premium_users.add(
+        user_id
+    )
+
+    _premium_expiry[user_id] = expiry
+
+    return expiry
 
 
 # =========================================
 # DAILY USAGE
 # =========================================
 
-def _get_usage_record(
-    user_id: int,
-) -> dict:
-    """
-    Get or create today's usage record.
-    """
-
-    today = date.today().isoformat()
-
-    record = _usage.get(user_id)
-
-    if (
-        not record
-        or record.get("date") != today
-    ):
-
-        record = {
-            "date": today,
-            "investigations": 0,
-        }
-
-        _usage[user_id] = record
-
-    return record
-
-
-# =========================================
-# DAILY INVESTIGATIONS
-# =========================================
-
 def get_daily_investigations(
     user_id: int,
 ) -> int:
     """
-    Return today's investigation count.
+    Return the number of investigations performed
+    by the user today.
     """
 
-    record = _get_usage_record(
+    today = date.today()
+
+    record = _usage.get(
         user_id
     )
+
+    if not record:
+        return 0
+
+    if record.get("date") != today:
+        return 0
 
     return int(
         record.get(
-            "investigations",
+            "count",
             0,
         )
-    )
-
-
-# =========================================
-# CAN INVESTIGATE
-# =========================================
-
-def can_investigate(
-    user_id: int,
-) -> bool:
-    """
-    Determine whether the user can perform
-    another investigation.
-    """
-
-    # Admin bypass.
-    if is_admin(user_id):
-        return True
-
-    plan = get_user_plan(
-        user_id
-    )
-
-    # Premium has unlimited investigations.
-    if plan.daily_investigations is None:
-        return True
-
-    used = get_daily_investigations(
-        user_id
-    )
-
-    return (
-        used
-        < plan.daily_investigations
     )
 
 
@@ -368,30 +248,56 @@ def can_investigate(
 
 def record_investigation(
     user_id: int,
-) -> None:
+) -> int:
     """
-    Record one completed investigation.
+    Record one investigation for the user.
 
-    Admin investigations are not counted.
+    Returns the current daily investigation count.
     """
 
-    # Admin has unlimited investigations.
-    if is_admin(user_id):
-        return
+    today = date.today()
 
-    record = _get_usage_record(
+    record = _usage.get(
         user_id
     )
 
-    record["investigations"] = (
-        int(
-            record.get(
-                "investigations",
-                0,
-            )
+    if (
+        not record
+        or record.get("date") != today
+    ):
+
+        _usage[user_id] = {
+            "date": today,
+            "count": 1,
+        }
+
+        return 1
+
+    record["count"] = int(
+        record.get(
+            "count",
+            0,
         )
-        + 1
-    )
+    ) + 1
+
+    return record["count"]
+
+
+# =========================================
+# USER PLAN
+# =========================================
+
+def get_user_plan(
+    user_id: int,
+) -> Plan:
+    """
+    Return the user's current plan.
+    """
+
+    if is_premium(user_id):
+        return PREMIUM_PLAN
+
+    return FREE_PLAN
 
 
 # =========================================
@@ -402,26 +308,50 @@ def get_remaining_investigations(
     user_id: int,
 ) -> int | None:
     """
-    Return remaining daily investigations.
+    Return remaining investigations today.
 
-    Returns None for Admin and Premium users.
+    Premium users return None because they are unlimited.
     """
 
-    if is_admin(user_id):
-        return None
-
-    plan = get_user_plan(
-        user_id
-    )
-
-    if plan.daily_investigations is None:
+    if is_premium(user_id):
         return None
 
     used = get_daily_investigations(
         user_id
     )
 
+    limit = getattr(
+        FREE_PLAN,
+        "daily_limit",
+        3,
+    )
+
     return max(
-        plan.daily_investigations - used,
+        limit - used,
         0,
+    )
+
+
+# =========================================
+# INVESTIGATION PERMISSION
+# =========================================
+
+def can_investigate(
+    user_id: int,
+) -> bool:
+    """
+    Determine whether the user may perform
+    another investigation.
+    """
+
+    if is_premium(user_id):
+        return True
+
+    remaining = get_remaining_investigations(
+        user_id
+    )
+
+    return (
+        remaining is not None
+        and remaining > 0
     )
