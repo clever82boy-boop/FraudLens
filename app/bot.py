@@ -3,8 +3,16 @@ import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
 
+from app.analyzers.qr import decode_qr
+from app.storage.database import (
+    initialize_database,
+    process_premium_payment,
+)
+
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
+from app.reporting.investigation_report import generate_report
+from app.investigation.pipeline import investigate_target
 from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -35,7 +43,6 @@ from app.premium.access import (
     get_remaining_investigations,
     can_investigate,
     record_investigation,
-    activate_premium,
     get_premium_expiry,
 )
 
@@ -52,6 +59,8 @@ from app.malware.intelligence import investigate_malware_file
 # =========================================
 
 validate_required_configuration()
+
+initialize_database()
 
 bot = Bot(
     token=TELEGRAM_BOT_TOKEN
@@ -169,6 +178,55 @@ def get_reputation_value(
 
 
 # =========================================
+# HELP COMMAND
+# =========================================
+
+@dp.message(Command("help"))
+async def help_handler(
+    message: Message,
+):
+    """
+    Explain how to use FraudLens.
+    """
+
+    await message.answer(
+        "🛡️ <b>FraudLens Help</b>\n\n"
+
+        "<b>What can I investigate?</b>\n\n"
+
+        "🔎 <b>Suspicious links</b>\n"
+        "Send:\n"
+        "<code>/investigate https://example.com</code>\n\n"
+
+        "🦠 <b>Files / possible malware</b>\n"
+        "Send a file directly in this chat as a document.\n"
+        "FraudLens performs static analysis and hash-based "
+        "reputation checks.\n\n"
+
+        "📱 <b>QR codes / Quishing</b>\n"
+        "Send a QR-code image directly in the chat for analysis.\n\n"
+
+        "📄 <b>Documents</b>\n"
+        "Upload a supported document for investigation.\n\n"
+
+        "💎 <b>Premium</b>\n"
+        "Use <code>/premium</code> to view Premium options.\n\n"
+
+        "<b>Available commands</b>\n"
+        "• <code>/start</code> — Open FraudLens\n"
+        "• <code>/help</code> — Show this help message\n"
+        "• <code>/investigate URL</code> — Investigate a URL\n"
+        "• <code>/premium</code> — Premium information\n\n"
+
+        "⚠️ <i>FraudLens provides a preliminary "
+        "automated security assessment. Results should "
+        "not be treated as absolute proof of safety or malware.</i>",
+
+        parse_mode="HTML",
+    )
+
+
+# =========================================
 # PREMIUM KEYBOARD
 # =========================================
 
@@ -201,22 +259,40 @@ async def start_handler(
     message: Message,
 ):
     """
-    /start command.
+    Welcome message and usage guide.
     """
 
     await message.answer(
         "🛡️ <b>Welcome to FraudLens.</b>\n\n"
 
-        "I help investigate suspicious links "
-        "and potential scams.\n\n"
+        "I help investigate suspicious links, files, "
+        "QR codes, and potential scams.\n\n"
 
-        "🔎 <b>Usage:</b>\n"
+        "🔎 <b>Suspicious Links</b>\n"
+        "Use:\n"
         "<code>/investigate https://example.com</code>\n\n"
 
-        "💎 <b>Premium:</b>\n"
-        "<code>/premium</code>\n\n"
+        "🦠 <b>Malware / Files</b>\n"
+        "Send a file directly to this chat.\n"
+        "FraudLens will perform static analysis and "
+        "hash-based reputation checks.\n\n"
 
-        "FraudLens analyzes:\n"
+        "📱 <b>QR / Quishing</b>\n"
+        "Send a QR-code image directly to this chat.\n"
+        "FraudLens can inspect the QR destination for "
+        "potential threats.\n\n"
+
+        "📄 <b>Documents</b>\n"
+        "Upload a supported document directly to the chat "
+        "for investigation.\n\n"
+
+        "💎 <b>Premium</b>\n"
+        "Use <code>/premium</code> to view Premium options.\n\n"
+
+        "❓ <b>Need help?</b>\n"
+        "Use <code>/help</code> for detailed instructions.\n\n"
+
+        "<b>FraudLens analyzes:</b>\n"
         "• URL structure\n"
         "• DNS records\n"
         "• Domain registration\n"
@@ -224,14 +300,16 @@ async def start_handler(
         "• Reputation intelligence\n"
         "• Brand impersonation\n"
         "• QR / Quishing codes\n"
+        "• Documents\n"
+        "• Malware / suspicious files\n"
         "• Risk indicators\n\n"
 
-        "⚠️ FraudLens provides a preliminary "
-        "automated assessment.",
+        "⚠️ <i>FraudLens provides a preliminary "
+        "automated assessment. Results are not absolute "
+        "proof that a target is safe or malicious.</i>",
 
         parse_mode="HTML",
     )
-
 
 # =========================================
 # PREMIUM COMMAND
@@ -509,15 +587,38 @@ async def successful_payment_handler(
 
         return
 
+
     # =====================================
-    # ACTIVATE PREMIUM
+    # ATOMIC PAYMENT PROCESSING
     # =====================================
+
+    payment_id = str(
+        payment.telegram_payment_charge_id
+        or ""
+    ).strip()
+
+    if not payment_id:
+
+        await message.answer(
+            "❌ <b>Payment verification failed.</b>\n\n"
+            "Telegram did not provide a valid payment ID.\n"
+            "Please contact FraudLens support.",
+            parse_mode="HTML",
+        )
+
+        return
 
     try:
 
-        expiry = activate_premium(
-            user_id=user_id,
-            days=PREMIUM_DAYS,
+        payment_processed, expiry = (
+            process_premium_payment(
+                telegram_payment_id=payment_id,
+                user_id=user_id,
+                payload=payment.invoice_payload,
+                currency=payment.currency,
+                amount=payment.total_amount,
+                days=PREMIUM_DAYS,
+            )
         )
 
     except Exception as error:
@@ -527,11 +628,26 @@ async def successful_payment_handler(
             "Premium activation failed.</b>\n\n"
             "Please contact FraudLens support.\n\n"
             f"<code>{escape_html(error)}</code>",
-
             parse_mode="HTML",
         )
 
         return
+
+    # =====================================
+    # DUPLICATE PAYMENT
+    # =====================================
+
+    if not payment_processed:
+
+        await message.answer(
+            "ℹ️ <b>This payment has already been processed.</b>\n\n"
+            "Your existing Premium access has not been "
+            "extended a second time.",
+            parse_mode="HTML",
+        )
+
+        return
+
 
     # =====================================
     # EXPIRY DISPLAY
@@ -1553,6 +1669,345 @@ async def investigate_handler(
 
                 parse_mode="HTML",
             )
+
+
+# =========================================
+# QR / QUISHING INVESTIGATION
+# =========================================
+
+MAX_QR_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
+
+@dp.message(F.photo)
+async def qr_photo_handler(
+    message: Message,
+):
+    """
+    Analyze QR codes contained in Telegram photos.
+
+    Workflow:
+
+        Telegram photo
+            ↓
+        temporary file
+            ↓
+        decode_qr()
+            ↓
+        decoded URL
+            ↓
+        investigate_target()
+            ↓
+        generate_report()
+
+    QR payloads are never executed.
+    Decoded URLs are passed through the normal
+    FraudLens investigation pipeline.
+    """
+
+    user = message.from_user
+
+    if not user:
+        return
+
+    # =====================================
+    # GET HIGHEST-RESOLUTION PHOTO
+    # =====================================
+
+    if not message.photo:
+        return
+
+    photo = message.photo[-1]
+
+    # =====================================
+    # SIZE CHECK
+    # =====================================
+
+    if (
+        photo.file_size is not None
+        and photo.file_size > MAX_QR_FILE_SIZE
+    ):
+        await message.answer(
+            "🚫 <b>QR image is too large.</b>\n\n"
+            "FraudLens currently accepts QR images up to "
+            "<b>10 MB</b>.",
+            parse_mode="HTML",
+        )
+        return
+
+    progress = await message.answer(
+        "📱 <b>FraudLens QR / Quishing Analysis</b>\n\n"
+        "⏳ Downloading and decoding QR image...",
+        parse_mode="HTML",
+    )
+
+    temp_path: Path | None = None
+
+    try:
+
+        # =================================
+        # CREATE TEMPORARY FILE
+        # =================================
+
+        with tempfile.NamedTemporaryFile(
+            prefix="fraudlens_qr_",
+            suffix=".img",
+            delete=False,
+        ) as temp_file:
+
+            temp_path = Path(
+                temp_file.name
+            )
+
+        # =================================
+        # DOWNLOAD TELEGRAM PHOTO
+        # =================================
+
+        telegram_file = await bot.get_file(
+            photo.file_id
+        )
+
+        if not telegram_file.file_path:
+            raise RuntimeError(
+                "Telegram did not provide a file path."
+            )
+
+        await bot.download_file(
+            telegram_file.file_path,
+            destination=temp_path,
+        )
+
+        # =================================
+        # DEFENSIVE SIZE CHECK
+        # =================================
+
+        actual_size = temp_path.stat().st_size
+
+        if actual_size == 0:
+            raise ValueError(
+                "Downloaded image is empty."
+            )
+
+        if actual_size > MAX_QR_FILE_SIZE:
+            raise ValueError(
+                "Downloaded image exceeds the 10 MB limit."
+            )
+
+        # =================================
+        # DECODE QR
+        # =================================
+
+        qr_result = decode_qr(
+            str(temp_path)
+        )
+
+        if not isinstance(
+            qr_result,
+            dict,
+        ):
+            raise RuntimeError(
+                "QR analyzer returned invalid data."
+            )
+
+        if not qr_result.get(
+            "success",
+            False,
+        ):
+            error = (
+                qr_result.get(
+                    "error"
+                )
+                or "QR decoding failed."
+            )
+
+            await progress.edit_text(
+                "❌ <b>QR analysis failed.</b>\n\n"
+                f"<code>{escape_html(error)}</code>",
+                parse_mode="HTML",
+            )
+
+            return
+
+        # =================================
+        # NO QR FOUND
+        # =================================
+
+        if not qr_result.get(
+            "found",
+            False,
+        ):
+            await progress.edit_text(
+                "📱 <b>No QR code detected.</b>\n\n"
+                "Please send a clear image containing "
+                "a visible QR code.",
+                parse_mode="HTML",
+            )
+
+            return
+
+        payloads = (
+            qr_result.get(
+                "payloads",
+                [],
+            )
+            or []
+        )
+
+        urls = (
+            qr_result.get(
+                "urls",
+                [],
+            )
+            or []
+        )
+
+        non_url_payloads = (
+            qr_result.get(
+                "non_url_payloads",
+                [],
+            )
+            or []
+        )
+
+        # =================================
+        # NON-URL QR PAYLOAD
+        # =================================
+
+        if not urls:
+
+            payload_text = (
+                "\n".join(
+                    f"• <code>{escape_html(payload)}</code>"
+                    for payload in payloads
+                )
+                if payloads
+                else "• None"
+            )
+
+            await progress.edit_text(
+                "📱 <b>QR code detected.</b>\n\n"
+                "<b>Payload:</b>\n"
+                f"{payload_text}\n\n"
+                "⚠️ This QR code does not contain a "
+                "URL, so there is no web destination "
+                "to investigate.",
+                parse_mode="HTML",
+            )
+
+            return
+
+        # =================================
+        # MULTIPLE URL PAYLOADS
+        # =================================
+
+        if len(urls) > 1:
+
+            url_text = "\n".join(
+                f"• <code>{escape_html(url)}</code>"
+                for url in urls
+            )
+
+            await progress.edit_text(
+                "📱 <b>Multiple QR URLs detected.</b>\n\n"
+                f"{url_text}\n\n"
+                "⚠️ FraudLens currently investigates "
+                "one QR destination at a time.",
+                parse_mode="HTML",
+            )
+
+            return
+
+        # =================================
+        # INVESTIGATE DECODED URL
+        # =================================
+
+        target = str(
+            urls[0]
+        ).strip()
+
+        await progress.edit_text(
+            "📱 <b>QR / Quishing Investigation</b>\n\n"
+            f"<b>Decoded URL:</b>\n"
+            f"<code>{escape_html(target)}</code>\n\n"
+            "⏳ Investigating destination...",
+            parse_mode="HTML",
+        )
+
+        investigation = investigate_target(
+            target
+        )
+
+        if not isinstance(
+            investigation,
+            dict,
+        ):
+            raise RuntimeError(
+                "Investigation pipeline returned invalid data."
+            )
+
+        # =================================
+        # GENERATE UNIFIED REPORT
+        # =================================
+
+        report = generate_report(
+            investigation,
+            target=target,
+        )
+
+        if not report:
+            raise RuntimeError(
+                "Report generator returned an empty report."
+            )
+
+        # =================================
+        # QR CONTEXT + REPORT
+        # =================================
+
+        final_report = (
+            "📱 <b>QR / QUISHING INVESTIGATION</b>\n\n"
+            f"<b>Decoded URL:</b>\n"
+            f"<code>{escape_html(target)}</code>\n\n"
+            f"{escape_html(report)}"
+        )
+
+        await progress.edit_text(
+            final_report,
+            parse_mode="HTML",
+        )
+
+    except Exception as error:
+
+        try:
+
+            await progress.edit_text(
+                "❌ <b>QR investigation failed.</b>\n\n"
+                f"<code>{escape_html(error)}</code>",
+                parse_mode="HTML",
+            )
+
+        except Exception:
+
+            await message.answer(
+                "❌ <b>QR investigation failed.</b>\n\n"
+                f"<code>{escape_html(error)}</code>",
+                parse_mode="HTML",
+            )
+
+    finally:
+
+        # =================================
+        # DELETE TEMPORARY IMAGE
+        # =================================
+
+        if temp_path is not None:
+
+            try:
+
+                temp_path.unlink(
+                    missing_ok=True
+                )
+
+            except Exception:
+                pass
 
 
 # =========================================

@@ -12,3 +12,10 @@ app_phase1_complete/
 *.backup
 *.backup_*
 *.before_*
+
+# Runtime data and local databases
+data/
+*.db
+
+# Temporary smoke-test artifacts
+smoke_test.txt

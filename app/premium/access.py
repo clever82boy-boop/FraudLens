@@ -3,16 +3,17 @@ FraudLens Premium Access
 
 Handles:
 - Admin unlimited access
-- Premium-user state
-- Free-user daily investigation limits
-- Premium activation and expiry
+- Persistent Premium-user state
+- Persistent Premium expiry
+- Persistent free-user daily investigation limits
+- Premium activation
 
 Payment processing is handled separately.
 """
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 
 from app.config import ADMIN_USER_ID
 
@@ -22,23 +23,22 @@ from app.premium.plans import (
     Plan,
 )
 
-
-# =========================================
-# IN-MEMORY USER DATABASE
-# =========================================
-
-_premium_users: set[int] = set()
-
-_usage: dict[int, dict] = {}
-
-_premium_expiry: dict[int, datetime] = {}
+from app.storage.database import (
+    DEFAULT_DATABASE_PATH,
+    get_premium_state,
+    get_usage_count,
+    increment_usage,
+    set_premium_state,
+)
 
 
-# =========================================
+# ============================================================
 # ADMIN STATUS
-# =========================================
+# ============================================================
 
-def is_admin(user_id: int) -> bool:
+def is_admin(
+    user_id: int,
+) -> bool:
     """
     Determine whether a Telegram user is the
     configured FraudLens administrator.
@@ -50,11 +50,13 @@ def is_admin(user_id: int) -> bool:
     return user_id == ADMIN_USER_ID
 
 
-# =========================================
+# ============================================================
 # PREMIUM STATUS
-# =========================================
+# ============================================================
 
-def is_premium(user_id: int) -> bool:
+def is_premium(
+    user_id: int,
+) -> bool:
     """
     Determine whether a Telegram user currently
     has Premium access.
@@ -65,32 +67,38 @@ def is_premium(user_id: int) -> bool:
     if is_admin(user_id):
         return True
 
-    if user_id not in _premium_users:
-        return False
+    premium, expiry = get_premium_state(
+        user_id,
+        DEFAULT_DATABASE_PATH,
+    )
 
-    expiry = _premium_expiry.get(user_id)
+    if not premium:
+        return False
 
     if expiry is None:
         return True
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(
+        timezone.utc
+    )
 
     if now < expiry:
         return True
 
-    _premium_users.discard(user_id)
-
-    _premium_expiry.pop(
-        user_id,
-        None,
+    # Expired Premium is removed from persistent state.
+    set_premium_state(
+        user_id=user_id,
+        premium=False,
+        expiry=None,
+        database_path=DEFAULT_DATABASE_PATH,
     )
 
     return False
 
 
-# =========================================
+# ============================================================
 # SET PREMIUM
-# =========================================
+# ============================================================
 
 def set_premium(
     user_id: int,
@@ -102,32 +110,31 @@ def set_premium(
     Manually enabled Premium has no expiry.
     """
 
+    if is_admin(user_id):
+        return
+
     if enabled:
 
-        _premium_users.add(
-            user_id
-        )
-
-        _premium_expiry.pop(
-            user_id,
-            None,
+        set_premium_state(
+            user_id=user_id,
+            premium=True,
+            expiry=None,
+            database_path=DEFAULT_DATABASE_PATH,
         )
 
     else:
 
-        _premium_users.discard(
-            user_id
+        set_premium_state(
+            user_id=user_id,
+            premium=False,
+            expiry=None,
+            database_path=DEFAULT_DATABASE_PATH,
         )
 
-        _premium_expiry.pop(
-            user_id,
-            None,
-        )
 
-
-# =========================================
+# ============================================================
 # PREMIUM EXPIRY
-# =========================================
+# ============================================================
 
 def get_premium_expiry(
     user_id: int,
@@ -145,14 +152,17 @@ def get_premium_expiry(
     if not is_premium(user_id):
         return None
 
-    return _premium_expiry.get(
-        user_id
+    _, expiry = get_premium_state(
+        user_id,
+        DEFAULT_DATABASE_PATH,
     )
 
+    return expiry
 
-# =========================================
+
+# ============================================================
 # ACTIVATE PREMIUM
-# =========================================
+# ============================================================
 
 def activate_premium(
     user_id: int,
@@ -179,15 +189,19 @@ def activate_premium(
         timezone.utc
     )
 
-    current_expiry = _premium_expiry.get(
-        user_id
+    current_premium, current_expiry = (
+        get_premium_state(
+            user_id,
+            DEFAULT_DATABASE_PATH,
+        )
     )
 
     if (
-        user_id in _premium_users
+        current_premium
         and current_expiry is not None
         and current_expiry > now
     ):
+        from datetime import timedelta
 
         expiry = (
             current_expiry
@@ -195,24 +209,26 @@ def activate_premium(
         )
 
     else:
+        from datetime import timedelta
 
         expiry = (
             now
             + timedelta(days=days)
         )
 
-    _premium_users.add(
-        user_id
+    set_premium_state(
+        user_id=user_id,
+        premium=True,
+        expiry=expiry,
+        database_path=DEFAULT_DATABASE_PATH,
     )
-
-    _premium_expiry[user_id] = expiry
 
     return expiry
 
 
-# =========================================
+# ============================================================
 # DAILY USAGE
-# =========================================
+# ============================================================
 
 def get_daily_investigations(
     user_id: int,
@@ -222,29 +238,16 @@ def get_daily_investigations(
     by the user today.
     """
 
-    today = date.today()
-
-    record = _usage.get(
-        user_id
-    )
-
-    if not record:
-        return 0
-
-    if record.get("date") != today:
-        return 0
-
-    return int(
-        record.get(
-            "count",
-            0,
-        )
+    return get_usage_count(
+        user_id=user_id,
+        usage_date=date.today(),
+        database_path=DEFAULT_DATABASE_PATH,
     )
 
 
-# =========================================
+# ============================================================
 # RECORD INVESTIGATION
-# =========================================
+# ============================================================
 
 def record_investigation(
     user_id: int,
@@ -255,37 +258,16 @@ def record_investigation(
     Returns the current daily investigation count.
     """
 
-    today = date.today()
-
-    record = _usage.get(
-        user_id
+    return increment_usage(
+        user_id=user_id,
+        usage_date=date.today(),
+        database_path=DEFAULT_DATABASE_PATH,
     )
 
-    if (
-        not record
-        or record.get("date") != today
-    ):
 
-        _usage[user_id] = {
-            "date": today,
-            "count": 1,
-        }
-
-        return 1
-
-    record["count"] = int(
-        record.get(
-            "count",
-            0,
-        )
-    ) + 1
-
-    return record["count"]
-
-
-# =========================================
+# ============================================================
 # USER PLAN
-# =========================================
+# ============================================================
 
 def get_user_plan(
     user_id: int,
@@ -300,9 +282,9 @@ def get_user_plan(
     return FREE_PLAN
 
 
-# =========================================
+# ============================================================
 # REMAINING INVESTIGATIONS
-# =========================================
+# ============================================================
 
 def get_remaining_investigations(
     user_id: int,
@@ -322,7 +304,7 @@ def get_remaining_investigations(
 
     limit = getattr(
         FREE_PLAN,
-        "daily_limit",
+        "daily_investigations",
         3,
     )
 
@@ -332,9 +314,9 @@ def get_remaining_investigations(
     )
 
 
-# =========================================
+# ============================================================
 # INVESTIGATION PERMISSION
-# =========================================
+# ============================================================
 
 def can_investigate(
     user_id: int,
@@ -355,3 +337,4 @@ def can_investigate(
         remaining is not None
         and remaining > 0
     )
+
